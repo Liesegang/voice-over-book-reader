@@ -559,14 +559,14 @@ fn wheel(unit: egui::MouseWheelUnit, y: f32) -> egui::Event {
 }
 
 #[test]
-fn reader_error_keeps_long_framework_paths_inside_the_window() {
+fn reader_error_toast_stays_at_the_edge_and_expires_during_repeated_failures() {
     let mut fixture = TestApp::new();
     fixture.app.screen = Screen::Reader;
     let message = format!(
         "本文を表示できません: Book renderer: {}Chromium Embedded Framework",
         "/Applications/Voice Over Book Reader.app/Contents/Frameworks/".repeat(3)
     );
-    fixture.app.open_error = Some(message.clone());
+    fixture.app.notify_reader_error(message.clone());
     let size = vec2(820., 580.);
     let output = fixture.frame(size, vec![]);
     let bounds = output
@@ -578,8 +578,20 @@ fn reader_error_keeps_long_framework_paths_inside_the_window() {
             }
             _ => None,
         })
-        .expect("the full diagnostic must be painted");
+        .expect("the diagnostic must be painted");
     assert!(Rect::from_min_size(Pos2::ZERO, size).contains_rect(bounds));
+    assert!(bounds.top() > size.y * 0.65);
+    let deadline = fixture.app.notice.as_ref().unwrap().1;
+    fixture.app.notify_reader_error(message.clone());
+    assert_eq!(fixture.app.notice.as_ref().unwrap().1, deadline);
+    fixture.app.notice.as_mut().unwrap().1 -= Duration::from_secs(4);
+    let expired = fixture.frame(size, vec![]);
+    assert!(!paints_text(&expired, "本文を表示できません"));
+    assert!(fixture.app.notice.is_none());
+    fixture.app.notify_reader_error(message);
+    assert!(fixture.app.notice.is_none());
+    fixture.app.notify_reader_error("別のエラー".into());
+    assert!(paints_text(&fixture.frame(size, vec![]), "別のエラー"));
 }
 
 fn text_bounds(output: &egui::FullOutput, prefix: &str) -> Rect {

@@ -10,9 +10,14 @@
             if(command?.type!=='page'||typeof key!=='string'||!/^(0|[1-9]\d{0,19})$/.test(key))throw Error('Invalid Page completion request');
             if(job&&BigInt(key)<BigInt(job.key))return {pending:false,cancelled:true,events:[]};
             if(!job||job.key!==key){
+                if(command.revision!==state().revision)return {pending:false,cancelled:true,events:[]};
                 const carried=job&&!job.delivered?job.events.filter(event=>!matches(event,job)):[];
                 dispatch(command);
                 const value={key,command,guard:state(),events:[...carried,...drain()],ready:false,delivered:false};job=value;
+                if(value.guard.confirmed===false){
+                    value.delivered=true;
+                    return {pending:false,cancelled:true,events:value.events.filter(event=>!matches(event,value))};
+                }
                 if(!value.events.some(event=>matches(event,value)||event.type==='error'&&event.revision===command.revision))throw Error('Page dispatch did not produce its acknowledgement');
                 if(value.events.some(event=>event.type==='error'&&event.revision===command.revision))value.ready=true;
                 else view.requestAnimationFrame(()=>{if(job!==value||!current(value))return;view.requestAnimationFrame(()=>{if(job===value&&current(value))value.ready=true;});});
@@ -35,7 +40,6 @@
     const clock=()=>view.performance.now(),installStarted=clock();
     const getComputedStyle=view.getComputedStyle?.bind(view);
     const MutationObserver=view.MutationObserver,Highlight=view.Highlight,CSS=view.CSS;
-    const setTimeout=view.setTimeout.bind(view),clearTimeout=view.clearTimeout.bind(view);
     const encoder = new TextEncoder();
     const byteLength = text => encoder.encode(text).length;
     const toUtf16 = (text, bytes) => {
@@ -57,7 +61,8 @@
     let revision = 0, chapter = 0, serial = 0, turnTicket = 0, page = 0, pages = 1;
     let vertical = false, reverse = false, stride = 1, fixed = false;
     let options, body, root, bindingList = [], byId = new Map(), byNode = new WeakMap();
-    let starts = [null], queue = [], resizeTimer, observer, applying=false, confirmed=false, invalidationPending=false,typographyStyle,measurementMarker;
+    let starts = [null], queue = [], observer, applying=false, confirmed=false, invalidationPending=false,typographyStyle,measurementMarker;
+    let layoutWidth,layoutHeight;
     const nativeStyles=new WeakMap();
     const textMetrics=new WeakMap();
     const themedImages=new WeakMap(),imageWrites=new WeakMap();let scannedImagePixels=0;
@@ -267,9 +272,13 @@
         const rgb=[16+((page&7)*32),16+(((page>>>3)&7)*32),128+((revision&3)*32)];css(measurementMarker,{'background-color':`rgb(${rgb.join(',')})`});return rgb;
     };
     const position = () => emit({type:'position',chapter,page,pages,start:starts[page]??null,marker:marker()});
-    const invalidate=reason=>{if(invalidationPending)return;turnTicket++;confirmed=false;invalidationPending=true;emit({type:'invalidated',reason});};
+    // Invalidate the measurement and its outstanding font/image awaits together.
+    // A resize event can also arrive *after* Configure measured the new viewport.
+    const invalidate=reason=>{if(invalidationPending)return;serial++;confirmed=false;invalidationPending=true;emit({type:'invalidated',reason});};
+    const checkViewport=()=>{
+        if(options&&(layoutWidth!==view.innerWidth||layoutHeight!==view.innerHeight))invalidate('viewport_changed');
+    };
     const turn = (index, located=null) => {
-        if(!confirmed)throw Error('Pagination is not confirmed for this revision');
         if (!Number.isInteger(index) || index<0 || index>=pages) throw Error('Page index outside confirmed pagination');
         turnTicket++;
         page=index;
@@ -281,6 +290,7 @@
         let phaseStarted=profile?clock():0;
         // Request used fonts before awaiting them.
         root.getBoundingClientRect();await doc.fonts?.ready;
+        if(token!==serial)return;
         if(profile){profile.fonts_ms=clock()-phaseStarted;phaseStarted=clock();}
         const images=[...doc.querySelectorAll('img')];if(profile)profile.images=images.length;
         await Promise.all(images.map(async image=>{
@@ -288,7 +298,7 @@
             // Failed or incomplete images retain the existing error path.
             if(options.pagination_only&&image.complete&&image.naturalWidth>0)return;
             try {if(image.decode)await image.decode();else if(!image.complete)await new Promise((resolve,reject)=>{image.addEventListener('load',resolve,{once:true});image.addEventListener('error',reject,{once:true});});}
-            catch {fail(`Image could not be decoded: ${image.getAttribute('src')??''}`);}
+            catch {if(token===serial)fail(`Image could not be decoded: ${image.getAttribute('src')??''}`);}
         }));
         if(profile){profile.images_ms=clock()-phaseStarted;phaseStarted=clock();}
         if(token!==serial)return;
@@ -316,7 +326,7 @@
                 root.getBoundingClientRect();
             }
         }
-        root.getBoundingClientRect();if(token!==serial)return;
+        root.getBoundingClientRect();checkViewport();if(token!==serial)return;
         if(profile){profile.ruby_ms=clock()-phaseStarted;phaseStarted=clock();}
         const content = fixed ? 1 : vertical ? body.scrollHeight : body.scrollWidth;
         pages=fixed?1:Math.max(1,Math.ceil(content/stride));page=0;buildStarts(profile);
@@ -343,6 +353,7 @@
     const layout = async (bindMs=0) => {
         const profile=options.measurement_marker?{revision,chapter,install_ms:installMs,snapshot_ms:snapshotMs,font_choice_ms:fontChoiceMs,bind_ms:bindMs,apply_ms:0,fonts_ms:0,images_ms:0,adapt_ms:0,ruby_ms:0,starts_ms:0,total_ms:0,source_nodes:originalNodes.length,text_runs:0,range_queries:0,char_queries:0,ruby_nodes:0,images:0,pages:0,started:clock()}:null;
         const token=++serial;applying=true;confirmed=false;invalidationPending=false;observer?.disconnect();page=0;root=doc.documentElement;body=doc.body??root;fixed=options.flow==='fixed';
+        layoutWidth=view.innerWidth;layoutHeight=view.innerHeight;
         if(rootStyle===null)root.removeAttribute('style');else root.setAttribute('style',rootStyle);
         if(body!==root){if(bodyStyle===null)body.removeAttribute('style');else body.setAttribute('style',bodyStyle);}
         css(root,{'overflow':'hidden','scroll-behavior':'auto'});
@@ -381,7 +392,7 @@
             css(body,{'position':'absolute','top':`${t}px`,'left':`${l}px`,'margin':'0','padding':'0','box-sizing':'border-box','width':`${w}px`,'height':`${h}px`,'min-width':'0','max-width':'none','min-height':'0','max-height':'none','column-width':`${Math.max(1,(inline-gap*(columns-1))/columns)}px`,'column-gap':`${gap}px`,'column-fill':'auto','overflow':'visible','transform':'none','scroll-behavior':'auto'});
         }
         if(profile)profile.apply_ms=clock()-profile.started;
-        await ready(token,profile);
+        try{await ready(token,profile);}catch(error){if(token===serial)fail(error);}
     };
     const rubyBase=node=>{
         const ruby=(isText(node)?node.parentElement:node)?.closest?.('rt,rp,rtc')?.closest('ruby');if(!ruby)return null;
@@ -438,6 +449,12 @@
                 bind(command.nodes);await layout(options.measurement_marker?clock()-bindStarted:0);return;
             }
             if(command.revision!==revision)return;
+            if(command.type==='page'||command.type==='locate'||command.type==='fragment'){
+                checkViewport();
+                // The host may have read Pagination just before invalidation.
+                // It owns the target and will resend it after the new layout.
+                if(!confirmed){invalidate('pagination_pending');return;}
+            }
             switch(command.type){
                 case 'page':turn(command.index);break;
                 case 'locate':{
@@ -481,10 +498,10 @@
         }catch(error){fail(error);}
     };
     const drain=()=>queue.splice(0);
-    const pageReply=createPageReply(view,dispatch,drain,()=>({serial,revision,ticket:turnTicket}));
+    const pageReply=createPageReply(view,dispatch,drain,()=>({serial,revision,ticket:turnTicket,confirmed}));
     const bridge={dispatch,drain,pageReply,testing:{toUtf16,toUtf8,byteLength,snapshotSourceNodes,originalNodes,metrics,exactIndex,monochromeMask,createPageReply}};
     Object.defineProperty(view,'__vobrBook',{value:bridge,configurable:true});
-    view.addEventListener?.('resize',()=>{if(!options)return;confirmed=false;clearTimeout(resizeTimer);resizeTimer=setTimeout(()=>invalidate('viewport_changed'),50);});
+    view.addEventListener?.('resize',checkViewport);
     doc?.fonts?.addEventListener?.('loadingdone',()=>{if(options&&!applying)invalidate('fonts_changed');});
     doc?.addEventListener?.('load',event=>{if(options&&!applying&&['img','image','link'].includes(event.target?.localName)&&!ownImageWrite(event.target))invalidate('resource_changed');},{capture:true});
     doc?.addEventListener?.('click',event=>{

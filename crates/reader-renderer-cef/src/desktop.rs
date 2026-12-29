@@ -955,7 +955,7 @@ fn decode_page_reply(request: PageRequest, json: &str) -> Result<PageReply, Rend
             "Page reply exceeds the supported size".into(),
         ));
     }
-    let reply: PageReply =
+    let mut reply: PageReply =
         serde_json::from_str(json).map_err(|error| RendererError::Protocol(error.to_string()))?;
     if reply.pending {
         if reply.cancelled || !reply.events.is_empty() {
@@ -965,8 +965,24 @@ fn decode_page_reply(request: PageRequest, json: &str) -> Result<PageReply, Rend
         }
         return Ok(reply);
     }
+    if reply.cancelled {
+        // A normal drain may already have consumed Invalidated. Never leave
+        // the host waiting for a Position this keyed request cannot produce.
+        reply
+            .events
+            .retain(|event| !matches!(event, NavigatorEvent::Position { .. }));
+        if !reply.events.iter().any(|event| {
+            matches!(event, NavigatorEvent::Invalidated { revision, .. } if *revision == request.revision)
+        }) {
+            reply.events.push(NavigatorEvent::Invalidated {
+                revision: request.revision,
+                reason: "page_cancelled".into(),
+            });
+        }
+        return Ok(reply);
+    }
     let acknowledged=reply.events.iter().any(|event|matches!(event,NavigatorEvent::Position{revision,page,..} if *revision==request.revision && *page==request.index));
-    if !reply.cancelled && !acknowledged
+    if !acknowledged
         && !reply.events
             .iter()
             .any(|event| matches!(event, NavigatorEvent::Error { revision,.. } if *revision==request.revision))
@@ -1238,6 +1254,23 @@ mod page_reply_tests {
         assert!(matches!(
             cancelled.events[0],
             NavigatorEvent::Invalidated { .. }
+        ));
+    }
+
+    #[test]
+    fn cancelled_page_releases_the_host_even_if_invalidation_was_drained_separately() {
+        let request = PageRequest {
+            id: PAGE_REQUEST_PREFIX | 1,
+            revision: Revision(9),
+            index: 2,
+        };
+        let reply = decode_page_reply(request, r#"{"pending":false,"cancelled":true,"events":[{"type":"position","revision":9,"chapter":0,"page":2,"pages":5,"start":null}]}"#).unwrap();
+        assert!(matches!(
+            reply.events.as_slice(),
+            [NavigatorEvent::Invalidated {
+                revision: Revision(9),
+                ..
+            }]
         ));
     }
 

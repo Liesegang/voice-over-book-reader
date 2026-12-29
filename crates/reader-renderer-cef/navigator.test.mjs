@@ -96,12 +96,45 @@ function documentFixture({imageOnly=false,broken=false,authorFamily='JA, serif',
         };},
     };
     const family=element=>element?.style.getPropertyValue('font-family')||element?.family||(element?.parentElement?family(element.parentElement):'serif');
-    const view={document:doc,innerWidth:500,innerHeight:400,setTimeout,clearTimeout,performance:{now:()=>0},console:{debug(){}},addEventListener(){},
+    const listeners={},frames=[];
+    const view={document:doc,innerWidth:500,innerHeight:400,setTimeout,clearTimeout,performance:{now:()=>0},console:{debug(){}},
+        addEventListener(name,fn){listeners[name]=fn;},requestAnimationFrame(fn){frames.push(fn);},
         getComputedStyle:element=>({writingMode:'horizontal-tb',direction:'ltr',fontFamily:family(element)}),
         MutationObserver:class{observe(){}disconnect(){}},CSS:{highlights:new Map()},Highlight:class{constructor(...ranges){this.ranges=ranges;}},
     };
     return {bridge:context.__vobrInstallNavigator(view),decodes:()=>decodes,family:()=>family(text.parentElement),weight:()=>text.parentElement?.style.getPropertyValue('font-weight'),source:()=>text,
+        resize(width){view.innerWidth=width;listeners.resize();},frame(){for(const fn of frames.splice(0))fn();},
         marker:()=>properties.get(root.childNodes.find(node=>node.getAttribute?.('popover')==='manual'))?.get('background-color')};
+}
+// CEF can deliver resize after the native Configure, or between a confirmed
+// Pagination and its restore/Page command. Neither ordering is a book error.
+{
+    const f=documentFixture(),b=f.bridge;
+    const configure=revision=>b.dispatch({type:'configure',revision,chapter:0,nodes:[],options:{margins:[0,0,0,0],writing:'horizontal'}});
+    const locate=revision=>b.dispatch({type:'locate',revision,request_id:17,location:{chapter:0,node:4,offset:6}});
+    await configure(1);b.drain();
+    f.resize(500);
+    await locate(1);
+    assert.deepEqual(Array.from(b.drain(),e=>[e.type,e.page]),[['located',1]],'late resize for already measured geometry must not reject restore');
+    f.resize(480);
+    await locate(1);
+    const cancelled=b.pageReply({type:'page',revision:1,index:1},'1');
+    assert.equal(cancelled.cancelled,true);
+    assert.deepEqual(Array.from(cancelled.events,e=>e.type),['invalidated']);
+    const superseded=configure(2);
+    f.resize(490);
+    await superseded;
+    assert.deepEqual(Array.from(b.drain(),e=>e.type),['invalidated'],'old font waits cannot publish obsolete geometry');
+    await configure(3);
+    assert.deepEqual(Array.from(b.drain(),e=>e.type),['pagination','position']);
+    assert.equal(b.pageReply({type:'page',revision:1,index:1},'2').cancelled,true);
+    await locate(3);
+    assert.deepEqual(Array.from(b.drain(),e=>[e.type,e.page]),[['located',1]]);
+    const turn=()=>b.pageReply({type:'page',revision:3,index:0},'3');
+    assert.equal(turn().pending,true);f.frame();f.frame();
+    assert.deepEqual(Array.from(turn().events,e=>[e.type,e.page]),[['position',0]]);
+    await b.dispatch({type:'page',revision:3,index:20});
+    assert.match(b.drain()[0].message,/outside confirmed pagination/);
 }
 const fixture=documentFixture();
 await fixture.bridge.dispatch({type:'configure',revision:30,chapter:0,nodes:[],options:{margins:[0,0,0,0],flow:'reflowable',writing:'horizontal',font_family:'Noto Serif CJK JP',measurement_marker:true}});

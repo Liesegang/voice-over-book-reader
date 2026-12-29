@@ -36,7 +36,7 @@ pub(super) struct CefReader {
     compatibility_stamp: Option<CompatibilityLayoutStamp>,
     count_epoch: Arc<std::sync::atomic::AtomicU64>,
     cache_path: Option<PathBuf>,
-    error: Option<String>,
+    render_failed: bool,
     highlight: Option<(Locator, Locator)>,
     turn_pending: bool,
     hit_action: Option<Pos2>,
@@ -133,6 +133,7 @@ struct Pane {
     location_page_step: u32,
     displayed: bool,
     awaiting_location: bool,
+    fragment_target: Option<String>,
     loaded: bool,
     settings_revision: u64,
     turns: std::collections::VecDeque<bool>,
@@ -386,9 +387,15 @@ impl LocationFlight {
         // Preserve the sequence: an old response must never match a new seek.
     }
 
+    fn reflow_target(&self, same_page: bool) -> Option<Locator> {
+        self.current
+            .filter(|request| !request.follow)
+            .map(|request| request.location)
+            .or(self.completed.filter(|_| same_page))
+    }
+
     fn cancel_follow(&mut self) -> bool {
         self.pending_follow = None;
-        self.completed = None;
         if self.current.is_some_and(|r| r.follow) {
             self.current = None;
             true
@@ -498,6 +505,7 @@ impl Pane {
     fn cancel_navigation(&mut self) {
         self.page_flight.cancel();
         self.location_flight.cancel();
+        self.fragment_target = None;
         self.waiting_paint = None;
         self.awaiting_location = false;
     }
@@ -511,8 +519,13 @@ impl Pane {
     }
 
     fn configure_document(&mut self) -> Result<()> {
+        let fragment = self.fragment_target.take();
         self.cancel_navigation();
+        self.fragment_target = fragment;
         self.ready = false;
+        // Each DOM layout starts at zero, even when the requested page hasn't
+        // changed. Never treat a previous revision's page as already painted.
+        self.page = 0;
         if self.loaded {
             self.surface.command(&BookCommand::Configure {
                 revision: self.revision,
@@ -522,6 +535,16 @@ impl Pane {
             })?;
         }
         Ok(())
+    }
+
+    fn resize(&mut self, size: [u32; 2], scale: f32) -> Result<bool> {
+        if self.size == size && (self.scale - scale).abs() <= f32::EPSILON {
+            return Ok(false);
+        }
+        self.surface.resize(size, scale)?;
+        self.size = size;
+        self.scale = scale;
+        Ok(true)
     }
 
     fn request_page(&mut self) -> Result<()> {
@@ -541,6 +564,7 @@ impl Pane {
             revision: self.revision,
             index: self.requested_page as u32,
         })?;
+        self.location_flight.cancel();
         self.page_flight.begin(self.revision, self.requested_page);
         // A natural paint can arrive before Position. Keep the command in
         // flight until its matching acknowledgement AND the post-ack paint.
@@ -579,11 +603,12 @@ impl Pane {
 
     fn fragment(&mut self, fragment: String) -> Result<()> {
         self.cancel_navigation();
-        self.awaiting_location = true;
         self.surface.command(&BookCommand::Fragment {
             revision: self.revision,
-            fragment,
+            fragment: fragment.clone(),
         })?;
+        self.awaiting_location = true;
+        self.fragment_target = Some(fragment);
         Ok(())
     }
 }
@@ -665,7 +690,7 @@ impl CefReader {
             compatibility_stamp: None,
             count_epoch: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             cache_path: None,
-            error: None,
+            render_failed: false,
             highlight: None,
             count_plan: None,
             count_plan_started: false,
@@ -678,6 +703,13 @@ impl CefReader {
             context_pending: false,
             suppress_click_until: Instant::now(),
         }
+    }
+    pub(super) fn confirmed_location(&self, chapter: usize, page: usize) -> Option<Locator> {
+        let pane = self.panes[0].as_ref()?;
+        if !pane.ready || pane.chapter != chapter || pane.page != page {
+            return None;
+        }
+        pane.location_flight.completed
     }
     pub(super) fn turn_ready(&self) -> bool {
         !self.turn_pending && self.panes_ready()
@@ -732,7 +764,7 @@ impl CefReader {
             .collect()
     }
     pub(super) fn speech_has_error(&self) -> bool {
-        self.error.is_some()
+        self.render_failed
     }
     fn release_pane(&mut self, pane: Option<Pane>) {
         if let Some(mut pane) = pane {
@@ -783,7 +815,7 @@ impl CefReader {
             let _ = origin.unregister_global();
         }
         self.layout_key.clear();
-        self.error = None;
+        self.render_failed = false;
         self.highlight = None;
         self.book_key.clear();
         self.turn_pending = false;
@@ -925,6 +957,7 @@ impl CefReader {
             location_page_step: 1,
             displayed: false,
             awaiting_location: false,
+            fragment_target: None,
             loaded: false,
             settings_revision: self.revision,
             turns: Default::default(),
@@ -1064,24 +1097,18 @@ impl CefReader {
             } else {
                 0
             };
-            if pane.settings_revision != self.revision
-                || pane.options.fixed_horizontal_align != alignment
-            {
+            let reconfigure = pane.settings_revision != self.revision
+                || pane.options.fixed_horizontal_align != alignment;
+            if reconfigure {
                 pane.settings_revision = self.revision;
-                pane.revision = next_document_revision(pane.revision, self.revision);
                 pane.options = options(&app.book.chapters[next], &app.settings, p, &self.font_css);
                 pane.options.fixed_horizontal_align = alignment;
                 if alignment != 0 {
                     pane.options.margins[if plan.first_slot == 0 { 1 } else { 3 }] = 0.;
                 }
-                pane.configure_document()?;
             }
-            let size = geometry.physical;
-            if pane.size != size || (pane.scale - scale).abs() > f32::EPSILON {
-                pane.surface.resize(size, scale)?;
-                pane.size = size;
-                pane.scale = scale;
-                pane.revision.0 += 1;
+            if pane.resize(geometry.physical, scale)? || reconfigure {
+                pane.revision = next_document_revision(pane.revision, self.revision);
                 pane.configure_document()?;
             }
             pane.set_requested_page(0);
@@ -1171,12 +1198,16 @@ impl CefReader {
                                 }
                             }
                             pane.page = page;
+                            if pane.awaiting_location {
+                                pane.fragment_target = None;
+                            }
                         }
                         NavigatorEvent::Located {
                             request_id,
                             location,
                             page,
                             found,
+                            start,
                             ..
                         } => {
                             if !pane.ready
@@ -1188,7 +1219,11 @@ impl CefReader {
                                 continue;
                             }
                             pane.page = (*page as usize).min(pane.starts.len().saturating_sub(1));
+                            tracing::info!(target: "vobr_perf", phase="cef_location_confirmed",
+                                chapter=pane.chapter, revision=pane.revision.0, page=pane.page,
+                                node=location.node, offset=location.offset, found=*found);
                             if !*found {
+                                pane.location_flight.completed = start.map(from_source);
                                 crate::latency::event("cef_location_fallback", *request_id);
                             }
                             if let Some(next) = pane.location_flight.next_follow() {
@@ -1201,11 +1236,26 @@ impl CefReader {
                                 pane.waiting_paint = Some(pane.surface.request_repaint()?);
                             }
                         }
-                        NavigatorEvent::Invalidated { .. } => {
+                        NavigatorEvent::Invalidated { reason, .. } => {
+                            tracing::info!(target: "vobr_perf", phase="cef_layout_invalidated",
+                                chapter=pane.chapter, revision=pane.revision.0, %reason);
+                            // An earlier reply in this same drain must not move
+                            // the native cursor after this revision is retired.
+                            events.retain(|event| {
+                                !matches!(
+                                    event,
+                                    NavigatorEvent::Pagination { .. }
+                                        | NavigatorEvent::Position { .. }
+                                        | NavigatorEvent::Located { .. }
+                                )
+                            });
                             pane.revision.0 += 1;
                             pane.configure_document()?;
                         }
-                        NavigatorEvent::Error { message, .. } => anyhow::bail!("{message}"),
+                        NavigatorEvent::Error { message, .. } => {
+                            pane.cancel_navigation();
+                            anyhow::bail!("{message}");
+                        }
                         _ => {}
                     }
                     if visible {
@@ -1674,16 +1724,13 @@ impl ReaderApp {
     pub(super) fn chromium_reader(&mut self, ui: &mut Ui, p: Palette) {
         let mut reader = self.cef_reader.take().unwrap();
         reader.poll_retiring();
-        if let Err(error) = self.chromium_reader_inner(&mut reader, ui, p) {
-            reader.error = Some(error.to_string());
-        }
-        if let Some(error) = reader.error.as_ref() {
-            reader_error(
-                ui,
-                ui.max_rect(),
-                format!("本文を表示できません: {error}"),
-                p,
-            );
+        match self.chromium_reader_inner(&mut reader, ui, p) {
+            Err(error) => {
+                reader.render_failed = true;
+                self.notify_reader_error(format!("本文を表示できません: {error:#}"));
+            }
+            Ok(()) if reader.turn_ready() => reader.render_failed = false,
+            Ok(()) => {}
         }
         self.cef_reader = Some(reader);
     }
@@ -1746,11 +1793,25 @@ impl ReaderApp {
         reader.bind_book(self)?;
         reader.runtime.as_ref().unwrap().pump();
         let previous_key = reader.layout_key.clone();
+        // Repeated resize steps must keep the exact original source, not the
+        // first glyph of each intermediate page (which drifts backwards).
+        let restoring = reader.panes[0]
+            .as_ref()
+            .filter(|pane| pane.chapter == self.chapter)
+            .and_then(|pane| pane.location_flight.reflow_target(pane.page == self.page));
         let scale = ui.ctx().pixels_per_point();
         reader.configure(self, rect.size(), scale, p);
         if previous_key != reader.layout_key {
-            if self.pending_page_index.is_none() && self.pending_page_fraction.is_none() {
-                self.pending_restore = self.current_book_locator().or(self.pending_restore);
+            if self.pending_page_index.is_none()
+                && self.pending_page_fraction.is_none()
+                && reader.panes[0]
+                    .as_ref()
+                    .is_none_or(|pane| pane.fragment_target.is_none())
+            {
+                self.pending_restore = self
+                    .pending_restore
+                    .or(restoring)
+                    .or_else(|| self.current_book_locator());
             }
             self.pagination_index = None;
             self.pagination_pending = true;
@@ -1840,11 +1901,10 @@ impl ReaderApp {
             } else {
                 0
             };
-            if pane.settings_revision != reader.revision
-                || pane.options.fixed_horizontal_align != fixed_alignment
-            {
+            let reconfigure = pane.settings_revision != reader.revision
+                || pane.options.fixed_horizontal_align != fixed_alignment;
+            if reconfigure {
                 pane.settings_revision = reader.revision;
-                pane.revision.0 = pane.revision.0.max(reader.revision) + 1;
                 pane.options = options(
                     &self.book.chapters[target],
                     &self.settings,
@@ -1855,16 +1915,11 @@ impl ReaderApp {
                 if fixed_alignment != 0 {
                     pane.options.margins[if physical_slot == 0 { 1 } else { 3 }] = 0.;
                 }
-                pane.configure_document()?;
             }
-            let pixels = geometry.physical;
-            if pane.size != pixels || (pane.scale - scale).abs() > f32::EPSILON {
-                pane.surface.resize(pixels, scale)?;
-                pane.size = pixels;
-                pane.scale = scale;
-                // A DPI-only resize can keep the logical viewport unchanged,
-                // so it need not produce a DOM resize invalidation.
-                pane.revision.0 += 1;
+            // Resize first, then send just one Configure for this frame. A
+            // DPI-only change may not generate any DOM resize event.
+            if pane.resize(geometry.physical, scale)? || reconfigure {
+                pane.revision = next_document_revision(pane.revision, reader.revision);
                 pane.configure_document()?;
             }
             pane.set_requested_page(target_page);
@@ -1878,7 +1933,13 @@ impl ReaderApp {
                 )?;
             }
             let mut pane_events = Vec::new();
+            let revision = pane.revision;
             CefReader::poll_pane(&reader.render, pane, &mut pane_events, true)?;
+            if slot == 0 && pane.revision != revision {
+                // Reissue interrupted source restores only after Pagination.
+                // Numeric turns retain their requested page and paint fence.
+                self.pending_restore = self.pending_restore.or(restoring);
+            }
             let target_rect = pane.paint_rect(geometry, rect, physical_slot)?;
             if pane.last_rect != Some(target_rect) {
                 tracing::info!(target: "vobr_perf", phase="cef_present_geometry",chapter=pane.chapter,
@@ -1980,7 +2041,13 @@ impl ReaderApp {
                             )
                         });
                         pane.locate(location)?;
-                    } else if let Some(fragment) = self.pending_fragment.take() {
+                    } else if let Some(fragment) = self.pending_fragment.take().or_else(|| {
+                        if pane.awaiting_location {
+                            None
+                        } else {
+                            pane.fragment_target.take()
+                        }
+                    }) {
                         events.retain(|event| {
                             !matches!(
                                 event,
@@ -3283,6 +3350,26 @@ mod auxiliary_tests {
         let follow = flight.next_follow().unwrap();
         assert!(flight.cancel_follow());
         assert!(flight.complete(follow.id, follow.location).is_none());
+    }
+
+    #[test]
+    fn repeated_reflows_keep_the_exact_source_until_numeric_navigation() {
+        let source = Locator {
+            chapter: 2,
+            node: 110,
+            offset: 9,
+        };
+        let mut flight = LocationFlight::default();
+        for _ in 0..4 {
+            let request = flight.begin(source, false);
+            assert_eq!(flight.reflow_target(false), Some(source));
+            flight.complete(request.id, source).unwrap();
+            assert!(!flight.cancel_follow());
+            assert_eq!(flight.reflow_target(true), Some(source));
+            assert_eq!(flight.reflow_target(false), None);
+            flight.cancel();
+        }
+        assert_eq!(flight.reflow_target(true), None);
     }
 
     #[test]

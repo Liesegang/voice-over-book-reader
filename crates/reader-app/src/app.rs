@@ -111,6 +111,7 @@ struct DictionaryPopup {
 const READING_FOOTER_HEIGHT: f32 = crate::reading_surface::READER_METADATA_HEIGHT;
 const MAX_JUMP_MARKS: usize = 5;
 const AUTOMATIC_PREFETCH_IDLE: Duration = Duration::from_millis(350);
+const NOTICE_DURATION: Duration = Duration::from_secs(4);
 
 fn seek_slider_rect(row: Rect) -> Rect {
     Rect::from_min_max(
@@ -245,7 +246,8 @@ pub struct ReaderApp {
     last_library_refresh: Instant,
     reader_window: bool,
     opening: bool,
-    open_error: Option<String>,
+    open_failed: bool,
+    failed_chapter: Option<usize>,
     chapter_request: u64,
     chapter_loading: Option<usize>,
     chapter_prefetch: std::collections::HashSet<usize>,
@@ -332,7 +334,8 @@ pub struct ReaderApp {
     screen_origin: Pos2,
     pixels_per_point: f32,
     parent_hwnd: Option<isize>,
-    pub(crate) notice: Option<(String, Instant)>,
+    notice: Option<(String, Instant)>,
+    last_reader_error: Option<(String, Instant)>,
     pub(crate) busy: bool,
     tx: Sender<Work>,
     rx: Receiver<Work>,
@@ -444,7 +447,8 @@ impl ReaderApp {
             reader_window: args.iter().any(|a| a == "--reader" || a == "--demo")
                 || book_argument(args).is_some(),
             opening: false,
-            open_error: None,
+            open_failed: false,
+            failed_chapter: None,
             chapter_request: 0,
             chapter_loading: None,
             chapter_prefetch: std::collections::HashSet::new(),
@@ -534,6 +538,7 @@ impl ReaderApp {
             pixels_per_point: 1.,
             parent_hwnd: None,
             notice: None,
+            last_reader_error: None,
             busy: false,
             tx,
             rx,
@@ -651,6 +656,52 @@ impl ReaderApp {
     }
     pub(crate) fn notify(&mut self, message: impl Into<String>) {
         self.notice = Some((message.into(), Instant::now()));
+    }
+    fn notify_reader_error(&mut self, message: String) {
+        let now = Instant::now();
+        // Suppress a burst until it has been quiet for a full toast lifetime.
+        // Last occurrence is independent of the visible toast's fixed deadline.
+        if let Some((previous, last_seen)) = &mut self.last_reader_error
+            && *previous == message
+            && now.duration_since(*last_seen) < NOTICE_DURATION
+        {
+            *last_seen = now;
+            return;
+        }
+        tracing::error!(%message, "Reader error");
+        self.last_reader_error = Some((message.clone(), now));
+        self.notify(message);
+    }
+    fn paint_notice(&mut self, ctx: &egui::Context, bounds: Rect, p: Palette) {
+        let Some((message, started)) = &self.notice else {
+            return;
+        };
+        let remaining = NOTICE_DURATION.saturating_sub(started.elapsed());
+        if remaining.is_zero() {
+            self.notice = None;
+            return;
+        }
+        ctx.request_repaint_after(remaining);
+        // Paint only: no Area, focus, hit target or book layout change.
+        let painter = ctx.layer_painter(egui::LayerId::new(
+            egui::Order::Foreground,
+            Id::unique("notification"),
+        ));
+        let mut job = egui::text::LayoutJob::simple(
+            message.clone(),
+            FontId::proportional(14.),
+            p.ink,
+            (bounds.width() - 64.).clamp(1., 540.),
+        );
+        job.wrap.max_rows = 3;
+        let text = painter.layout_job(job);
+        let rect = Align2::RIGHT_BOTTOM.anchor_size(
+            bounds.right_bottom() - vec2(18., 78.),
+            text.size() + vec2(28., 20.),
+        );
+        painter.rect_filled(rect, 10., p.panel);
+        painter.rect_stroke(rect, 10., (1., p.border), egui::StrokeKind::Inside);
+        painter.galley(rect.min + vec2(14., 10.), text, p.ink);
     }
     pub(crate) fn save_settings(&mut self) {
         self.invalidate_automatic_prefetch();
@@ -790,7 +841,9 @@ impl ReaderApp {
         crate::latency::event("book_open_requested", generation);
         self.busy = true;
         self.opening = true;
-        self.open_error = None;
+        self.open_failed = false;
+        self.failed_chapter = None;
+        self.last_reader_error = None;
         self.screen = Screen::Reader;
         self.focus = true;
         self.layout = BookLayout::default();
@@ -1003,8 +1056,12 @@ impl ReaderApp {
                             }
                         }
                         Err(error) => {
-                            if request == self.chapter_request {
-                                self.open_error = Some(error);
+                            if request > 0
+                                && request == self.chapter_request
+                                && index == self.chapter
+                            {
+                                self.failed_chapter = Some(index);
+                                self.notify_reader_error(format!("章を開けません: {error}"));
                             }
                         }
                     }
@@ -1087,7 +1144,7 @@ impl ReaderApp {
                     self.drawer = Drawer::Toc;
                     self.jump_marks.clear();
                     self.opening = false;
-                    self.open_error = None;
+                    self.open_failed = false;
                     self.chapter_loading = None;
                     self.chapter_prefetch.clear();
                     self.search_results.clear();
@@ -1130,7 +1187,8 @@ impl ReaderApp {
                 } => {
                     self.busy = false;
                     self.opening = false;
-                    self.open_error = Some(format!("書籍を開けません: {e}"));
+                    self.open_failed = true;
+                    self.notify_reader_error(format!("書籍を開けません: {e}"));
                 }
                 Work::Shelf(Ok(entries)) => {
                     self.shelf_progress.clear();
@@ -1227,10 +1285,10 @@ impl ReaderApp {
     fn persist_position(&mut self) {
         let _persist = crate::latency::span("reading_position_persist", self.open_generation);
         if let Some(locator) = self
-            .layout
-            .pages
-            .get(self.page)
-            .and_then(|p| p.first_locator())
+            .cef_reader
+            .as_ref()
+            .and_then(|reader| reader.confirmed_location(self.chapter, self.page))
+            .or_else(|| self.layout.pages.get(self.page)?.first_locator())
         {
             let progress = self
                 .page_numbers()
@@ -2411,6 +2469,10 @@ impl ReaderApp {
 
 impl ReaderApp {
     fn reader(&mut self, ui: &mut Ui, p: Palette) {
+        if self.open_failed || self.failed_chapter == Some(self.chapter) {
+            return;
+        }
+        self.failed_chapter = None;
         if self.cef_reader.is_some() && self.book.epub.is_some() {
             self.chromium_reader(ui, p);
             return;
@@ -2463,10 +2525,6 @@ impl ReaderApp {
                 FontId::proportional(15.),
                 p.muted,
             );
-            return;
-        }
-        if let Some(error) = &self.open_error {
-            reader_error(ui, rect, error.clone(), p);
             return;
         }
         if self.book.chapters.is_empty() {
@@ -3082,7 +3140,7 @@ impl ReaderApp {
         ) {
             Ok(texture) => texture,
             Err(error) => {
-                self.notify(format!("画像の描画: {error}"));
+                self.notify_reader_error(format!("画像の描画: {error}"));
                 None
             }
         }
@@ -3985,19 +4043,7 @@ impl eframe::App for ReaderApp {
         self.footnote_popup(&ctx);
         self.auxiliary_popup(&ctx, p);
         self.service_dialogs(&ctx);
-        if let Some((message, time)) = &self.notice
-            && time.elapsed() < Duration::from_millis(2600)
-        {
-            egui::Area::new(Id::unique("notification"))
-                .anchor(Align2::CENTER_BOTTOM, vec2(0., -78.))
-                .order(egui::Order::Foreground)
-                .show(&ctx, |ui| {
-                    egui::Frame::popup(ui.style()).show(ui, |ui| {
-                        ui.set_max_width(700.);
-                        ui.label(message);
-                    });
-                });
-        }
+        self.paint_notice(&ctx, all, p);
         #[cfg(target_os = "macos")]
         for path in crate::open_documents::take() {
             self.open_document(path);
@@ -4123,7 +4169,8 @@ impl eframe::App for ReaderApp {
                     layout: &self.layout_key,
                     chapter: self.chapter,
                     page: self.page,
-                    error: self.open_error.is_some()
+                    error: self.open_failed
+                        || self.failed_chapter.is_some()
                         || self.speech_error.is_some()
                         || reader.is_some_and(|reader| reader.speech_has_error()),
                     panes: reader
@@ -4192,17 +4239,6 @@ fn strip_tags(html: &str) -> String {
         .replace("&amp;", "&")
         .replace("&lt;", "<")
         .replace("&gt;", ">")
-}
-
-fn reader_error(ui: &Ui, rect: Rect, message: String, p: Palette) {
-    let galley = ui.painter().layout(
-        message,
-        FontId::proportional(15.),
-        p.ink,
-        (rect.width() - 48.).max(1.),
-    );
-    let origin = rect.center() - galley.size() * 0.5;
-    ui.painter().galley(origin, galley, p.ink);
 }
 
 pub(super) fn book_argument(args: &[String]) -> Option<PathBuf> {
