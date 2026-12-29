@@ -135,9 +135,6 @@ pub unsafe fn windows_entry(instance: *mut std::ffi::c_void, sandbox_info: *mut 
 }
 
 pub fn direct_entry() -> Result<()> {
-    if std::env::args().any(|argument| argument == "--native-renderer") {
-        return crate::run_native_shell();
-    }
     #[cfg(windows)]
     {
         // The shipped executable is CEF's sandbox bootstrap, which enters the

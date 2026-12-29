@@ -22,6 +22,7 @@ struct Node {
     text: Option<String>,
     svg: Option<String>,
     children: Vec<Node>,
+    ruby_base: std::cell::Cell<Option<(u32, u32)>>,
 }
 
 impl Node {
@@ -73,6 +74,7 @@ fn xml_tree(xml: &str) -> Result<Node> {
         Node {
             id,
             tag: node.tag_name().name().to_ascii_lowercase(),
+            ruby_base: Default::default(),
             attrs,
             text: node.is_text().then(|| node.text().unwrap_or("").to_owned()),
             svg: matches!(node.tag_name().name(), "svg" | "math")
@@ -116,7 +118,8 @@ fn html_tree(html: &str) -> Node {
         let svg = matches!(element.value().name(), "svg" | "math").then(|| element.html());
         Node {
             id,
-            tag: element.value().name().to_owned(),
+            tag: element.value().name().to_ascii_lowercase(),
+            ruby_base: Default::default(),
             attrs,
             text: None,
             svg,
@@ -632,6 +635,7 @@ fn open_epub_metadata<R: Read + Seek + Send + 'static>(reader: R, id: String) ->
         }
         chapters.push(Chapter {
             id: chapters.len() as u32,
+            source_nodes: Default::default(),
             title: format!("Chapter {}", chapters.len() + 1),
             href: href.clone(),
             writing_mode: WritingMode::Horizontal,
@@ -771,6 +775,168 @@ fn open_epub_metadata<R: Read + Seek + Send + 'static>(reader: R, id: String) ->
     Ok(book)
 }
 
+/// XML and HTML give different preorder IDs even for well-formed XHTML:
+/// HTML discards whitespace around <head> and inserts implicit elements.
+/// Ignore a standalone doctype in the XML prolog, without enabling DTDs,
+/// entity expansion or external resolution on untrusted book input.
+fn xml_chapter_root(content: &str) -> &str {
+    let mut rest = content.trim_start_matches('\u{feff}').trim_start();
+    loop {
+        let end = if rest.starts_with("<?") {
+            "?>"
+        } else if rest.starts_with("<!--") {
+            "-->"
+        } else {
+            break;
+        };
+        let Some((_, next)) = rest.split_once(end) else {
+            return content;
+        };
+        rest = next.trim_start();
+    }
+    let Some(mut declaration) = rest.strip_prefix("<!DOCTYPE") else {
+        return content;
+    };
+    if !declaration.starts_with(char::is_whitespace) {
+        return content;
+    }
+    // Skip the complete prolog declaration, never pass its entities to the
+    // parser. Quotes and comments in an internal subset can contain ] or >.
+    let mut subset = false;
+    while let Some((index, token)) = declaration
+        .match_indices(['\'', '"', '<', '[', ']', '>'])
+        .next()
+    {
+        declaration = &declaration[index + 1..];
+        let end = match token {
+            "'" | "\"" => token,
+            "<" if declaration.starts_with("!--") => "-->",
+            "<" if declaration.starts_with('?') => "?>",
+            "[" => {
+                subset = true;
+                continue;
+            }
+            "]" => {
+                subset = false;
+                continue;
+            }
+            ">" if !subset => return declaration,
+            _ => continue,
+        };
+        let Some((_, next)) = declaration.split_once(end) else {
+            break;
+        };
+        declaration = next;
+    }
+    content
+}
+
+fn epub_document(content: &str, media: Option<&str>) -> Node {
+    if media == Some("text/html") {
+        return html_tree(content);
+    }
+    xml_tree(xml_chapter_root(content)).unwrap_or_else(|_| html_tree(content))
+}
+
+// Only unversioned positions can originate from the retired native EPUB
+// parser. Never use its tree to render or assign IDs to the live document.
+fn legacy_collision(content: &str, media: Option<&str>, chapter: &Chapter, loc: Locator) -> bool {
+    let Some(current) = chapter.source_nodes.get(loc.node as usize) else {
+        return true;
+    };
+    let byte = loc.offset as usize;
+    let valid_text = |s: &str| byte < s.len() && s.is_char_boundary(byte);
+    if !current.text.as_deref().map_or_else(
+        || {
+            matches!(
+                current.tag.as_str(),
+                "img" | "image" | "svg" | "object" | "video"
+            ) && byte == 0
+        },
+        valid_text,
+    ) {
+        return true;
+    }
+    let old = if media == Some("text/html") {
+        let Ok(xml) = xml_tree(content) else {
+            return false;
+        };
+        xml
+    } else if xml_chapter_root(content) != content && xml_tree(content).is_err() {
+        html_tree(content)
+    } else {
+        return false;
+    };
+    let old = source_document(old);
+    let Some(other) = old.get(loc.node as usize) else {
+        return false;
+    };
+    if !other.text.as_deref().map_or_else(
+        || matches!(other.tag.as_str(), "img" | "image" | "svg") && byte == 0,
+        valid_text,
+    ) {
+        return false;
+    }
+    // Equal strings alone cannot distinguish repeated paragraphs. Count
+    // occurrences up to this exact ID, ignoring implicit structural nodes.
+    let occurrence = |nodes: &[SourceNode]| {
+        nodes[..=loc.node as usize]
+            .iter()
+            .filter(|node| node.text == current.text && node.tag == current.tag)
+            .count()
+    };
+    current.text != other.text
+        || current.tag != other.tag
+        || occurrence(&old) != occurrence(&chapter.source_nodes)
+}
+
+impl Book {
+    pub fn legacy_epub_collision(&self, loc: Locator) -> Result<bool> {
+        let Some(source) = &self.epub else {
+            return Ok(false);
+        };
+        let chapter = self
+            .chapters
+            .get(loc.chapter as usize)
+            .filter(|chapter| chapter.loaded)
+            .context("Missing chapter for legacy position")?;
+        let bytes = source
+            .resource(&chapter.href)?
+            .context("Missing legacy EPUB resource")?;
+        let media = source
+            .media_types()
+            .and_then(|types| types.get(&chapter.href));
+        Ok(legacy_collision(
+            &decode_text(&bytes)?,
+            media.map(String::as_str),
+            chapter,
+            loc,
+        ))
+    }
+}
+
+/// Move the parse tree's original runs into the immutable document shared
+/// by the native reader, Chromium view and offscreen pagination frames.
+fn source_document(root: Node) -> Arc<[SourceNode]> {
+    fn visit(node: Node, path: &mut Vec<u32>, nodes: &mut Vec<SourceNode>) {
+        nodes.push(SourceNode {
+            id: node.id,
+            path: path.clone(),
+            tag: node.tag,
+            text: node.text,
+            ruby_base: node.ruby_base.into_inner(),
+        });
+        for (index, child) in node.children.into_iter().enumerate() {
+            path.push(index as u32);
+            visit(child, path, nodes);
+            path.pop();
+        }
+    }
+    let mut nodes = Vec::new();
+    visit(root, &mut Vec::new(), &mut nodes);
+    nodes.into()
+}
+
 pub(crate) fn parse_epub_chapter(
     source: &crate::EpubSource,
     spec: &crate::epub::ChapterSpec,
@@ -779,7 +945,8 @@ pub(crate) fn parse_epub_chapter(
         .resource(&spec.href)?
         .with_context(|| format!("Missing EPUB chapter: {}", spec.href))?;
     let content = decode_text(bytes.as_slice())?;
-    let tree = xml_tree(&content).unwrap_or_else(|_| html_tree(&content));
+    let media = source.media_types().and_then(|types| types.get(&spec.href));
+    let tree = epub_document(&content, media.map(String::as_str));
     let mut css = String::new();
     for link in tree.descendants("link").filter(|node| {
         node.attr("rel")
@@ -799,6 +966,7 @@ pub(crate) fn parse_epub_chapter(
         css.push('\n');
     }
     let mut chapter = parse_tree(&tree, spec.id, &spec.href, &css);
+    chapter.source_nodes = source_document(tree);
     chapter.presentation = PagePresentation {
         viewport: chapter.presentation.viewport.or(spec.presentation.viewport),
         ..spec.presentation
@@ -1537,6 +1705,7 @@ fn parse_tree(tree: &Node, chapter: u32, href: &str, stylesheets: &str) -> Chapt
     }
     Chapter {
         id: chapter,
+        source_nodes: Default::default(),
         title,
         href: href.to_owned(),
         writing_mode: mode,
@@ -2140,7 +2309,7 @@ impl ChapterParser<'_> {
                     .filter_map(|(base, reading)| {
                         self.ruby_atom(
                             self.inline_children(base, context),
-                            reading.text_content(),
+                            std::iter::once(reading),
                             context,
                         )
                     })
@@ -2153,7 +2322,7 @@ impl ChapterParser<'_> {
                     if child.tag == "rt" {
                         if let Some(atom) = self.ruby_atom(
                             std::mem::take(&mut pending),
-                            child.text_content(),
+                            std::iter::once(child),
                             context,
                         ) {
                             output.push(atom);
@@ -2169,19 +2338,32 @@ impl ChapterParser<'_> {
                 return output;
             }
             let bases = self.inline_children(node, context);
-            let ruby = node
-                .descendants("rt")
-                .map(Node::text_content)
-                .collect::<String>();
-            return self.ruby_atom(bases, ruby, context).into_iter().collect();
+            // An outer ruby must not consume or overwrite the inner rt.
+            // A second rtc is an alternative annotation, not more syllables.
+            let readings = if reading_nodes.is_empty() {
+                node.children
+                    .iter()
+                    .find(|child| child.tag == "rtc")
+                    .map(|rtc| rtc.descendants("rt").collect())
+                    .unwrap_or_default()
+            } else {
+                reading_nodes
+            };
+            if readings.is_empty() {
+                return bases;
+            }
+            return self
+                .ruby_atom(bases, readings.into_iter(), context)
+                .into_iter()
+                .collect();
         }
         self.inline_children(node, context)
     }
 
-    fn ruby_atom(
+    fn ruby_atom<'n>(
         &self,
         mut bases: Vec<Atom>,
-        ruby: String,
+        readings: impl Iterator<Item = &'n Node>,
         context: &ContextStyle,
     ) -> Option<Atom> {
         trim_atoms(&mut bases, false);
@@ -2191,6 +2373,12 @@ impl ChapterParser<'_> {
             .collect::<String>();
         if text.is_empty() {
             return None;
+        }
+        let start = bases.iter().find_map(|base| base.locator_at(0));
+        let mut ruby = String::new();
+        for reading in readings {
+            reading.ruby_base.set(start.map(|s| (s.node, s.offset)));
+            ruby.push_str(&reading.text_content());
         }
         let style = bases
             .first()
@@ -2328,6 +2516,153 @@ pub(crate) fn demo_book() -> Book {
 
 #[cfg(test)]
 mod charset_regression {
+    #[test]
+    fn ruby_groups_bind_to_their_own_parent_source_in_html_and_xhtml() {
+        for markup in [
+            "東<rt>とう</rt>京<rt>きょう</rt>",
+            "<rb>東</rb><rb>京</rb><rt>とう</rt><rt>きょう</rt>",
+        ] {
+            for mime in ["text/html", "application/xhtml+xml"] {
+                let input = format!(
+                    "<html><body><svg><linearGradient/></svg><p><ruby>{markup}</ruby></p></body></html>"
+                );
+                let tree = super::epub_document(&input, Some(mime));
+                let chapter = super::parse_tree(&tree, 0, "c", "");
+                let runs = super::source_document(tree);
+                assert!(runs.iter().any(|n| n.tag == "lineargradient"));
+                let targets: Vec<_> = runs.iter().filter_map(|n| n.ruby_base).collect();
+                let expected: Vec<_> = chapter
+                    .atoms()
+                    .into_iter()
+                    .filter(|a| a.ruby.is_some())
+                    .map(|a| {
+                        let l = a.locator_at(0).unwrap();
+                        (l.node, l.offset)
+                    })
+                    .collect();
+                assert_eq!(expected.len(), 2);
+                assert_eq!(targets, expected);
+            }
+        }
+    }
+
+    #[test]
+    fn source_paths_preserve_duplicate_runs_cdata_and_ruby_before_speech_normalization() {
+        let input = "<!DOCTYPE html><html><head/><body><p>猫<!-- break -->猫</p><p>前<![CDATA[😀]]>後<ruby>本<rt>ほん</rt></ruby>。<em>猫</em></p></body></html>";
+        let tree = super::epub_document(input, Some("application/xhtml+xml"));
+        let chapter = super::parse_tree(&tree, 0, "book.xhtml", "");
+        let source = super::source_document(tree);
+        let at = |path: &[u32]| source.iter().find(|node| node.path == path).unwrap();
+        assert_ne!(at(&[1, 0, 0]).id, at(&[1, 0, 1]).id);
+        assert_eq!(at(&[1, 1, 0]).text.as_deref(), Some("前😀後"));
+        assert_eq!(at(&[1, 1, 1, 1, 0]).text.as_deref(), Some("ほん"));
+        let atoms = chapter.atoms();
+        let ruby = atoms.iter().find(|a| a.ruby.is_some()).unwrap();
+        assert_eq!(ruby.spoken_text(), "ほん");
+        assert_eq!(ruby.locator_at(0).unwrap().node, at(&[1, 1, 1, 0]).id);
+        for atom in atoms {
+            for span in &atom.sources {
+                let node = source.iter().find(|node| node.id == span.node).unwrap();
+                let original = node.text.as_deref().unwrap();
+                assert_eq!(atom.text, original[span.start as usize..span.end as usize]);
+            }
+        }
+    }
+
+    #[test]
+    fn prefixed_xhtml_internal_subset_preserves_nested_ruby_and_repeated_scalars() {
+        let input = r#"<?xml version="1.0"?><!DOCTYPE h:html [
+          <!-- ]> --><!ENTITY unused "quoted ]> text">
+        ]><h:html xmlns:h="http://www.w3.org/1999/xhtml"><h:body>
+        <h:p>𠮷<h:em>野</h:em>𠮷<h:ruby>甲<h:ruby>乙<h:rt>おつ</h:rt></h:ruby><h:rt>こうおつ</h:rt></h:ruby></h:p>
+        </h:body></h:html>"#;
+        let tree = super::epub_document(input, Some("application/xhtml+xml"));
+        let chapter = super::parse_tree(&tree, 2, "prefixed.xhtml", "");
+        let nodes = super::source_document(tree);
+        assert_eq!(nodes[1].tag, "body");
+        let atoms = chapter.atoms();
+        assert_eq!(
+            atoms.iter().map(|a| a.spoken_text()).collect::<String>(),
+            "𠮷野𠮷こうおつ"
+        );
+        assert_ne!(atoms[0].locator_at(0), atoms[2].locator_at(0));
+        assert_eq!(atoms[2].locator_at(4).unwrap().offset, 4);
+        let targets: Vec<_> = nodes
+            .iter()
+            .filter_map(|n| n.ruby_base)
+            .map(|(id, _)| nodes[id as usize].text.as_deref().unwrap())
+            .collect();
+        assert_eq!(targets, ["乙", "甲"]);
+    }
+
+    #[test]
+    fn legacy_html_implicit_table_nodes_cannot_retarget_a_repeated_word() {
+        for next in ["乙", "甲"] {
+            let input = format!(
+                "<html><head/><body><table><tr><td>表</td></tr></table><table><tr><td>表</td></tr></table><p>甲</p><p>{next}</p></body></html>"
+            );
+            let old = super::source_document(super::xml_tree(&input).unwrap());
+            let tree = super::epub_document(&input, Some("text/html"));
+            let mut chapter = super::parse_tree(&tree, 0, "legacy.html", "");
+            chapter.source_nodes = super::source_document(tree);
+            let loc = crate::Locator {
+                chapter: 0,
+                node: old.last().unwrap().id,
+                offset: 0,
+            };
+            assert_eq!(
+                chapter.source_nodes[loc.node as usize].text.as_deref(),
+                Some("甲")
+            );
+            assert!(super::legacy_collision(
+                &input,
+                Some("text/html"),
+                &chapter,
+                loc
+            ));
+            let second = chapter.atoms().last().unwrap().locator_at(0).unwrap();
+            assert!(!super::legacy_collision(
+                &input,
+                Some("text/html"),
+                &chapter,
+                second
+            ));
+        }
+    }
+
+    #[test]
+    fn xhtml_doctype_keeps_dom_ids_and_utf8_offsets_for_clicks_and_speech() {
+        let xml = "<html xmlns='http://www.w3.org/1999/xhtml'>\n<head><title>題</title></head>\n<body><p>一文目。二文目。</p><table><tr><td>表</td></tr></table><p>次</p></body></html>";
+        for prolog in [
+            "",
+            "<!DOCTYPE html>",
+            "<?xml version='1.0'?>\n<!-- header -->\n<!DOCTYPE html PUBLIC '-//W3C//DTD XHTML 1.1//EN' 'http://example.invalid/xhtml.dtd'>\n",
+        ] {
+            let input = format!("{prolog}{xml}");
+            let tree = super::epub_document(&input, Some("application/xhtml+xml"));
+            let chapter = super::parse_tree(&tree, 3, "chapter.xhtml", "");
+            let atoms = chapter.atoms();
+            let first = atoms
+                .iter()
+                .find(|atom| atom.text.starts_with('一'))
+                .unwrap();
+            assert_eq!(
+                first.locator_at(12),
+                Some(crate::Locator {
+                    chapter: 3,
+                    node: 8,
+                    offset: 12
+                })
+            );
+            let last = atoms.iter().find(|atom| atom.text == "次").unwrap();
+            assert_eq!(last.locator_at(0).unwrap().node, 14);
+        }
+        let html = super::epub_document(xml, Some("text/html"));
+        assert!(html.descendants("tbody").next().is_some());
+        let subset = "<!DOCTYPE html [<!ENTITY a 'untrusted'>]><html>&a;</html>";
+        assert!(super::xml_tree(super::xml_chapter_root(subset)).is_err());
+    }
+
     #[test]
     fn metadata_open_defers_cover_and_loads_only_the_requested_chapter() {
         use std::io::Write;

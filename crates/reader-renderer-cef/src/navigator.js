@@ -70,7 +70,6 @@
     const fail = error => emit({type:'error', message:String(error?.message ?? error)});
     const rectObject = r => ({x:r.x, y:r.y, width:r.width, height:r.height});
     const css = (el, props) => { for (const [key, value] of Object.entries(props)) el.style.setProperty(key, String(value), 'important');nativeStyles.set(el,el.getAttribute('style')); };
-    const nodeAt = path => path.reduce((node, index) => node?.childNodes[index], doc.documentElement);
     const ownImageWrite=el=>{const write=imageWrites.get(el);return !!write&&el.getAttribute('src')===write.src&&el.getAttribute('srcset')===write.srcset;};
     const setImageSource=(image,source)=>{imageWrites.set(image,{src:source,srcset:image.getAttribute('srcset')});if(source===null)image.removeAttribute('src');else image.setAttribute('src',source);};
     const monochromeMask=(rgba,width,height)=>{
@@ -151,25 +150,30 @@
             finally{canvas.width=canvas.height=0;}
         }
     };
-    // Original preorder IDs precede reader styles, including head/rt/rp.
+    // Snapshot original structure before writing reader styles. Only the
+    // source model supplies identities; a DOM walk never allocates them.
     const isText=node=>node?.nodeType===3||node?.nodeType===4;
     const snapshotSourceNodes=element=>{
         const out=[];
-        const walk=node=>{
-            out.push({node:out.length,dom:node});
+        const walk=(node,path)=>{
+            const item={dom:node,path,children:[]};
+            out.push(item);
             const children=[...node.childNodes];
             for(let i=0;i<children.length;i++){
                 const child=children[i];
-                if(child.nodeType===1){walk(child);continue;}
+                if(child.nodeType===1){item.children.push(walk(child,[...path,item.children.length]));continue;}
                 if(!isText(child))continue; // comments/PI break a run but have no ID
                 const parts=[];let text='',prefix=0,utf16_prefix=0;
                 while(i<children.length&&isText(children[i])){
                     const dom=children[i];parts.push({dom,prefix,utf16_prefix});text+=dom.data;prefix+=byteLength(dom.data);utf16_prefix+=dom.data.length;i++;
                 }
-                i--;out.push({node:out.length,dom:child,text,parts});
+                i--;
+                const run={dom:child,text,parts,path:[...path,item.children.length]};
+                item.children.push(run);out.push(run);
             }
+            return item;
         };
-        if(element)walk(element);return out;
+        if(element)walk(element,[]);return out;
     };
     const snapshotStarted=clock();
     const originalNodes=snapshotSourceNodes(doc?.documentElement);
@@ -177,22 +181,27 @@
     const fontChoice=globalThis.__vobrCreateFontChoice(view,originalNodes);
     const fontChoiceMs=clock()-fontChoiceStarted;
     let installMs=0;
-    const originalByDom=new WeakMap();
-    for(const b of originalNodes){for(const part of b.parts??[{dom:b.dom,prefix:0}])originalByDom.set(part.dom,b);}
     let rootStyle=doc?.documentElement?.getAttribute('style')??null;
     let bodyStyle=doc?.body?.getAttribute('style')??null;
     const bind = nodes => {
-        byId = new Map(); byNode = new WeakMap(); bindingList = [];
-        const add=item=>{byId.set(item.node,item);for(const part of item.parts??[{dom:item.dom,prefix:0,utf16_prefix:0}])byNode.set(part.dom,{...item,prefix:part.prefix,utf16_prefix:part.utf16_prefix});bindingList.push(item);};
-        if(!nodes.length){originalNodes.forEach(add);return;}
-        for (const binding of nodes) {
-            const node = nodeAt(binding.path), original=originalByDom.get(node);
-            if (!original || (binding.text != null && original.text !== binding.text)) {
-                fail(`Source node ${binding.node} differs from original DOM`); continue;
+        // A reflow changes the layout revision, never the document identity.
+        if(!nodes.length && bindingList.length)return;
+        if(!nodes.length)throw Error('Missing document source');
+        const ids=new Map(),doms=new WeakMap();
+        for(const {node,path,tag,text,ruby_base} of nodes){
+            const entry=path.reduce((parent,index)=>parent?.children?.[index],originalNodes[0]);
+            // XML names are Unicode. Match Rust's ASCII-only HTML folding.
+            const name=entry?.dom.localName;
+            const matches=text!=null ? entry?.text===text : name!=null&&(name===tag||name.replace(/[A-Z]/g,c=>c.toLowerCase())===tag);
+            if(!matches || ids.has(node) || doms.has(entry.dom))throw Error(`Invalid source binding ${node}`);
+            ids.set(node,entry);
+            for(const part of entry.parts??[{dom:entry.dom,prefix:0,utf16_prefix:0}]){
+                doms.set(part.dom,{node,parts:entry.parts,text,prefix:part.prefix,utf16_prefix:part.utf16_prefix,dom:entry.dom,ruby_base});
             }
-            if (byId.has(binding.node)) {fail(`Duplicate source node ${binding.node}`); continue;}
-            add({...original,node:binding.node});
         }
+        for(const [node,entry] of ids)entry.node=node;
+        bindingList=originalNodes.filter(entry=>doms.has(entry.dom));
+        byId=ids;byNode=doms;
     };
     const metrics=b=>{
         let value=textMetrics.get(b.parts);if(value)return value;
@@ -239,7 +248,7 @@
         starts = Array(pages).fill(null);
         for (const b of bindingList) {
             if (!b.parts) {
-                if(fixed || ['img','image','svg','object','video'].includes(b.dom.localName)){
+                if(['img','image','svg','object','video'].includes(b.dom.localName)){
                     const r=b.dom.getBoundingClientRect?.();if(r?.width && r.height){const p=pageOfRect(r);starts[p]??={chapter,node:b.node,offset:0};}
                 }continue;
             }
@@ -280,9 +289,12 @@
     };
     const turn = (index, located=null) => {
         if (!Number.isInteger(index) || index<0 || index>=pages) throw Error('Page index outside confirmed pagination');
-        turnTicket++;
-        page=index;
-        if (!fixed) css(body,{'transform':`translate${vertical?'Y':'X'}(${(reverse?1:-1)*page*stride}px)`});
+        // Same-page narration is a highlight update, not a page transition.
+        if(!located || page!==index){
+            turnTicket++;
+            page=index;
+            if (!fixed) css(body,{'transform':`translate${vertical?'Y':'X'}(${(reverse?1:-1)*page*stride}px)`});
+        }
         if(located){marker();emit({type:'located',chapter,page,start:starts[page]??null,...located});}
         else position();
     };
@@ -395,23 +407,65 @@
         try{await ready(token,profile);}catch(error){if(token===serial)fail(error);}
     };
     const rubyBase=node=>{
-        const ruby=(isText(node)?node.parentElement:node)?.closest?.('rt,rp,rtc')?.closest('ruby');if(!ruby)return null;
+        const annotation=(isText(node)?node.parentElement:node)?.closest?.('rt,rp,rtc');
+        if(!annotation)return null;
+        const base=byNode.get(annotation)?.ruby_base;
+        if(base)return {chapter,node:base[0],offset:base[1]};
+        const ruby=annotation.closest('ruby');if(!ruby)return null;
         const walk=doc.createTreeWalker(ruby,12);let n;
         while((n=walk.nextNode()))if(!n.parentElement.closest('rt,rp,rtc')){const i=n.data.search(/\S/u);if(i>=0){const loc=locator(n,i);if(loc)return loc;}}
         return null;
     };
     const hit = (x,y) => {
+        const element=doc.elementFromPoint(x,y);
+        const ruby=element&&rubyBase(element);
+        if(ruby)return ruby;
         const point=doc.caretPositionFromPoint?.(x,y);
         const range=point?null:doc.caretRangeFromPoint?.(x,y);
-        let node=point?.offsetNode??range?.startContainer,offset=point?.offset??range?.startOffset??0;
-        let result=node?(rubyBase(node)??locator(node,offset)):null;
-        if(!result){const element=doc.elementFromPoint(x,y);const b=element?byNode.get(element):null;if(b)result={chapter,node:b.node,offset:0};}
-        return result;
+        const node=point?.offsetNode??range?.startContainer,offset=point?.offset??range?.startOffset??0;
+        const b=node&&byNode.get(node);
+        if(b?.parts){
+            // A caret is a gap, not a glyph. Check both sides, including
+            // the trailing half of the last character, in CSS pixels.
+            const m=metrics(b),at=exactIndex(m.units,b.utf16_prefix+offset);
+            for(const i of [at,at-1]){
+                if(i<0||i+1>=m.bytes.length)continue;
+                const span={chapter,node:b.node,start:m.bytes[i],end:m.bytes[i+1]};
+                if([...rangeFor(span).getClientRects()].some(r=>x>=r.left&&x<r.right&&y>=r.top&&y<r.bottom)){
+                    return {chapter,node:b.node,offset:span.start};
+                }
+            }
+        }
+        // Retain fixed-layout image/SVG identity without treating a blank
+        // margin as the closest line of prose.
+        const image=element?.closest?.('img,image,svg,object,video');
+        const source=image&&byNode.get(image);
+        return source?{chapter,node:source.node,offset:0}:null;
+    };
+    const selectionBoundary=(range,end)=>{
+        if(!range)return null;
+        const container=end?range.endContainer:range.startContainer;
+        const offset=end?range.endOffset:range.startOffset;
+        if(isText(container))return locator(container,offset);
+        // An element offset counts children, not UTF-16 units. Resolve the
+        // first/last selected base character; never return the wrapper's ID.
+        const edge=node=>{
+            if(isText(node))return node.data.length?locator(node,end?node.data.length:0):null;
+            if(node.nodeType!==1||['rt','rp','rtc','script','style'].includes(node.localName))return null;
+            return scan(node,end?node.childNodes.length:0);
+        };
+        const scan=(node,from)=>{
+            for(let i=end?from-1:from;i>=0&&i<node.childNodes.length;i+=end?-1:1){
+                const loc=edge(node.childNodes[i]);if(loc)return loc;
+            }
+            return null;
+        };
+        return scan(container,offset);
     };
     const selectionInfo=()=>{
-        const s=doc.getSelection(),r=s?.rangeCount?s.getRangeAt(0):null,start=r?locator(r.startContainer,r.startOffset):null,end=r?locator(r.endContainer,r.endOffset):null;
+        const s=doc.getSelection(),r=s?.rangeCount&&!s.isCollapsed?s.getRangeAt(0):null,start=selectionBoundary(r,false),end=selectionBoundary(r,true);
         let text=s?.toString()??'';
-        if(s?.rangeCount){const contents=s.getRangeAt(0).cloneContents();contents.querySelectorAll?.('rt,rp,rtc,script,style').forEach(el=>el.remove());text=contents.textContent??text;}
+        if(r){const contents=r.cloneContents();contents.querySelectorAll?.('rt,rp,rtc,script,style').forEach(el=>el.remove());text=contents.textContent??text;}
         if(start&&end&&start.node===end.node){const b=byId.get(start.node);if(b?.parts){const m=metrics(b);text=b.text.slice(m.units[exactIndex(m.bytes,Math.min(start.offset,end.offset))],m.units[exactIndex(m.bytes,Math.max(start.offset,end.offset))]);}}
         return {start,end,text};
     };
@@ -465,7 +519,11 @@
                         if(loc.chapter!==chapter||!b)throw Error('Unmapped source locator');
                         const r=doc.createRange();
                         if(b.parts){const m=metrics(b),index=exactIndex(m.bytes,loc.offset);r.setStart(...resolveOffset(b,loc.offset));r.setEnd(...resolveOffset(b,m.bytes[Math.min(index+1,m.bytes.length-1)],true));}
-                        else r.selectNode(b.dom);
+                        else {
+                            if(loc.offset!==0||!['img','image','svg','object','video'].includes(b.dom.localName))
+                                throw Error('Source locator is not a reading target');
+                            r.selectNode(b.dom);
+                        }
                         const box=[...r.getClientRects()].find(r=>r.width>0&&r.height>0);
                         if(!box)throw Error('Source locator has no visible geometry');
                         target=pageOfRect(box);
@@ -476,7 +534,16 @@
                     turn(Math.floor(resolved/step)*step,{request_id,location:loc,found:target!==null,reason});break;
                 }
                 case 'fragment':fragment(command.fragment);break;
-                case 'hit_test':emit({type:'hit',location:hit(command.x,command.y)});break;
+                case 'hit_test':{
+                    const location=hit(command.x,command.y);
+                    const s=location&&!doc.getSelection()?.isCollapsed?selectionInfo():null;
+                    const inside=s?.start&&s.end&&s.text&&
+                        (s.start.node<location.node||s.start.node===location.node&&s.start.offset<=location.offset)&&
+                        (s.end.node>location.node||s.end.node===location.node&&s.end.offset>location.offset);
+                    emit({type:'hit',request_id:command.request_id??0,chapter,page,location,
+                        selection_start:inside?s.start:null,selection_end:inside?s.end:null,text:inside?s.text:''});
+                    break;
+                }
                 case 'rects':emit({type:'rects',rects:command.ranges.flatMap(span=>[...rangeFor(span).getClientRects()].map(rectObject))});break;
                 case 'highlight':{
                     if(!CSS?.highlights)throw Error('CSS Highlight API unavailable');

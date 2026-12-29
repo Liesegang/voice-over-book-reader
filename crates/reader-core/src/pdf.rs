@@ -281,6 +281,7 @@ pub(crate) fn open_pdf(path: &Path, id: String) -> Result<Book> {
         chapters.push(Chapter {
             presentation: crate::PagePresentation::default(),
             id: index as u32,
+            source_nodes: Default::default(),
             title: format!("Page {}", index + 1),
             href: format!("pdf-page:{index}"),
             writing_mode: WritingMode::Horizontal,

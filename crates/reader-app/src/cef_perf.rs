@@ -127,7 +127,6 @@ struct BurstCapture {
 
 pub(crate) struct PerfDriver {
     output: PathBuf,
-    requested_backend: &'static str,
     clock: Clock,
     deadline: Instant,
     phase: Phase,
@@ -187,11 +186,6 @@ impl PerfDriver {
         );
         Some(Self {
             output,
-            requested_backend: if args.iter().any(|argument| argument == "--native-renderer") {
-                "native"
-            } else {
-                "chromium"
-            },
             clock: Clock::new(),
             deadline: Instant::now() + Duration::from_secs(120),
             phase: Phase::Initial,
@@ -736,7 +730,7 @@ impl PerfDriver {
                 "Independent quality result after six settling frames: hidden baseline is refreshed after pagination; compare uncovered book plus a blank toolbar strip. Overlay hashes never gate turn/burst timing success; visible toolbar may cover marker"
             },
             "clock":self.clock.description(),
-            "requested_backend":self.requested_backend,
+            "requested_backend":"chromium",
             "count_only":self.count_only,
             "during_count":self.during_count,
             "chapter_boundary_fixture":self.chapter_turns,

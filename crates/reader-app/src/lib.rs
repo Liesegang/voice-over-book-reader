@@ -66,9 +66,7 @@ pub fn run_native_shell() -> anyhow::Result<()> {
     latency::event("process_started", 0);
     let args: Vec<String> = std::env::args().skip(1).collect();
     #[cfg(target_os = "macos")]
-    if !args.iter().any(|arg| arg == "--native-renderer") {
-        bootstrap::prepare_macos_application(&args)?;
-    }
+    bootstrap::prepare_macos_application(&args)?;
     // Only isolated screenshot/performance runs may alter the diagnostic
     // viewport. Normal reader launches retain the platform's native scale.
     let diagnostic = if args.iter().any(|arg| arg == "--data-dir")
@@ -109,9 +107,7 @@ pub fn run_native_shell() -> anyhow::Result<()> {
             .with_min_inner_size([820.0, 580.0]),
         ..Default::default()
     };
-    if !args.iter().any(|arg| arg == "--native-renderer") {
-        bootstrap::configure_gpu(&mut native)?;
-    }
+    bootstrap::configure_gpu(&mut native)?;
     #[cfg(target_os = "macos")]
     {
         // None makes eframe replace the bundle's Dock icon with the egui logo.

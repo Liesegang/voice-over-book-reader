@@ -12,9 +12,9 @@
         const loaded=new Promise((resolve,reject)=>{frame.onload=resolve;frame.onerror=reject;});
         frame.src='/case.xhtml?mode='+test.mode+'&code='+Number(test.code);document.body.append(frame);await loaded;
         const view=frame.contentWindow,doc=view.document,b=globalThis.__vobrInstallNavigator(view);
-        const original=b.testing.originalNodes.map(node=>({node:node.node,dom:node.dom,parts:node.parts?.map(part=>({dom:part.dom,data:part.dom.data}))}));
+        const original=b.testing.originalNodes.map(({path,dom,text,parts},node)=>({node,path,dom,tag:dom.localName?.toLowerCase(),text,parts:parts?.map(part=>({dom:part.dom,data:part.dom.data}))}));
         const options={flow:'reflowable',writing:test.mode==='vertical'?'vertical-rl':'horizontal',margins:[test.margin,test.margin,test.margin,test.margin],font_family:'Noto Serif CJK JP',font_size:test.font,line_height:1.65,letter_spacing:0,ruby_scale:.5,show_ruby:true,columns:1,default_css:globalThis.__vobrViewportDefaultCss};
-        await b.dispatch({type:'configure',revision:1,chapter:0,nodes:[],options});
+        await b.dispatch({type:'configure',revision:1,chapter:0,nodes:original,options});
         const events=b.drain(),error=events.find(e=>e.type==='error');if(error)throw Error(JSON.stringify(error));
         const pagination=events.find(e=>e.type==='pagination');if(!pagination)throw Error('Missing pagination');
         const vertical=test.mode==='vertical',stride=vertical?view.innerHeight:view.innerWidth,content={left:test.margin,top:test.margin,right:view.innerWidth-test.margin,bottom:view.innerHeight-test.margin};
@@ -59,7 +59,8 @@
     const fixedFrame=document.createElement('iframe');fixedFrame.style.cssText='position:fixed;inset:0;border:0;width:560px;height:680px';
     const fixedLoaded=new Promise(resolve=>fixedFrame.onload=resolve);fixedFrame.src='/case.xhtml?mode=vertical&fixed=1';document.body.append(fixedFrame);await fixedLoaded;
     const fixedView=fixedFrame.contentWindow,fixedDoc=fixedView.document,fixedBridge=globalThis.__vobrInstallNavigator(fixedView),fixedNodes=fixedBridge.testing.originalNodes.map(node=>node.dom),beforePadding=fixedView.getComputedStyle(fixedDoc.body).paddingTop;
-    await fixedBridge.dispatch({type:'configure',revision:1,chapter:0,nodes:[],options:{flow:'fixed',writing:'author',margins:[0,0,0,0],fixed_viewport:[560,680],font_family:'Noto Serif CJK JP',font_size:64,line_height:1.65,ruby_scale:.5,show_ruby:true,default_css:globalThis.__vobrViewportDefaultCss}});
+    const bindings=fixedBridge.testing.originalNodes.map(({path,dom,text},node)=>({path,node,tag:dom.localName?.toLowerCase(),text}));
+    await fixedBridge.dispatch({type:'configure',revision:1,chapter:0,nodes:bindings,options:{flow:'fixed',writing:'author',margins:[0,0,0,0],fixed_viewport:[560,680],font_family:'Noto Serif CJK JP',font_size:64,line_height:1.65,ruby_scale:.5,show_ruby:true,default_css:globalThis.__vobrViewportDefaultCss}});
     const fixedEvents=fixedBridge.drain(),fixedUnchanged=!fixedEvents.some(event=>event.type==='error')&&fixedView.getComputedStyle(fixedDoc.body).paddingTop===beforePadding&&!fixedDoc.body.style.getPropertyValue('padding-block-start')&&fixedNodes.every((node,index)=>node===fixedBridge.testing.originalNodes[index].dom&&node.isConnected);
     fixedFrame.remove();if(!fixedUnchanged)throw Error('Fixed author padding or original nodes changed');
     const report={cases:results,fixedUnchanged,allViewportClear:results.every(test=>test.viewportClear),allContentClear:results.every(test=>test.contentClear),scope:'Original Japanese prose, headings, ruby and native sample-style code. Range geometry is not a pixel-ink measurement.'};

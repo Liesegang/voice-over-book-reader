@@ -90,6 +90,9 @@ function documentFixture({imageOnly=false,broken=false,authorFamily='JA, serif',
         fonts,
         querySelectorAll:selector=>selector==='img'&&imageOnly?[image]:[],
         createElementNS:(_,name)=>make(name),addEventListener(){},
+        elementFromPoint:()=>text.parentElement,
+        caretPositionFromPoint:()=>({offsetNode:text,offset:3}),
+        getSelection:()=>doc.selection??{isCollapsed:true},
         createRange(){let a=0,b=1,selected=null;return {
             setStart:(_,offset)=>{a=offset;},setEnd:(_,offset)=>{b=offset;},selectNode:node=>{selected=node;},
             getClientRects:()=>selected?[selected.getBoundingClientRect()]:Array.from({length:Math.max(1,b-a)},(_,i)=>rect(a+i)),
@@ -103,14 +106,41 @@ function documentFixture({imageOnly=false,broken=false,authorFamily='JA, serif',
         MutationObserver:class{observe(){}disconnect(){}},CSS:{highlights:new Map()},Highlight:class{constructor(...ranges){this.ranges=ranges;}},
     };
     return {bridge:context.__vobrInstallNavigator(view),decodes:()=>decodes,family:()=>family(text.parentElement),weight:()=>text.parentElement?.style.getPropertyValue('font-weight'),source:()=>text,
+        select(a,b){doc.selection={rangeCount:1,isCollapsed:a===b,getRangeAt:()=>({startContainer:text,startOffset:a,endContainer:text,endOffset:b,cloneContents:()=>({})})};},
+        selectElement(){doc.selection={rangeCount:1,isCollapsed:false,getRangeAt:()=>({startContainer:body,startOffset:0,endContainer:body,endOffset:1,cloneContents:()=>({textContent:text.data})})};},
         resize(width){view.innerWidth=width;listeners.resize();},frame(){for(const fn of frames.splice(0))fn();},
         marker:()=>properties.get(root.childNodes.find(node=>node.getAttribute?.('popover')==='manual'))?.get('background-color')};
+}
+const textBindings=[{node:4,path:[1,0,0],text:'甲乙丙'}];
+const imageBindings=[{node:11,path:[1,0],tag:'img'}];
+{
+    const f=documentFixture(),b=f.bridge;
+    const configure=(revision,nodes)=>b.dispatch({type:'configure',revision,chapter:7,nodes,options:{margins:[0,0,0,0]}});
+    await configure(1,[]);
+    assert.match(b.drain()[0].message,/Missing document source/);
+    await configure(2,[{node:7,path:[1,0,0],text:'別の文'}]);
+    assert.match(b.drain()[0].message,/Invalid source binding/);
+    await configure(3,[{node:740,path:[1,0,0],text:'甲乙丙'},{node:9,path:[1,0],tag:'p'}]);
+    assert.deepEqual(Array.from(b.drain().find(e=>e.type==='pagination').page_starts,s=>s.node),[740,740]);
+    await configure(4,[]);
+    b.drain();
+    await b.dispatch({type:'locate',revision:4,request_id:7,location:{chapter:7,node:740,offset:6}});
+    assert.equal(b.drain()[0].page,1,'reflow retains the document ID instead of allocating DOM IDs');
+    await b.dispatch({type:'hit_test',revision:4,request_id:8,x:29,y:24});
+    assert.equal(b.drain()[0].location.node,740);
+    await b.dispatch({type:'locate',revision:4,request_id:9,location:{chapter:7,node:9,offset:0},fallback_page:1});
+    const structural=b.drain()[0];
+    assert.equal(structural.found,false,'a structural ID collision is not a successful restore');
+    assert.equal(structural.page,1);
+    f.source().parentElement.localName='Édition';
+    await configure(5,[{node:3,path:[1,0],tag:'Édition'},{node:8,path:[1,0,0],text:'甲乙丙'}]);
+    assert.equal(b.drain().find(e=>e.type==='pagination').page_starts[1].node,8);
 }
 // CEF can deliver resize after the native Configure, or between a confirmed
 // Pagination and its restore/Page command. Neither ordering is a book error.
 {
     const f=documentFixture(),b=f.bridge;
-    const configure=revision=>b.dispatch({type:'configure',revision,chapter:0,nodes:[],options:{margins:[0,0,0,0],writing:'horizontal'}});
+    const configure=revision=>b.dispatch({type:'configure',revision,chapter:0,nodes:textBindings,options:{margins:[0,0,0,0],writing:'horizontal'}});
     const locate=revision=>b.dispatch({type:'locate',revision,request_id:17,location:{chapter:0,node:4,offset:6}});
     await configure(1);b.drain();
     f.resize(500);
@@ -137,7 +167,7 @@ function documentFixture({imageOnly=false,broken=false,authorFamily='JA, serif',
     assert.match(b.drain()[0].message,/outside confirmed pagination/);
 }
 const fixture=documentFixture();
-await fixture.bridge.dispatch({type:'configure',revision:30,chapter:0,nodes:[],options:{margins:[0,0,0,0],flow:'reflowable',writing:'horizontal',font_family:'Noto Serif CJK JP',measurement_marker:true}});
+await fixture.bridge.dispatch({type:'configure',revision:30,chapter:0,nodes:textBindings,options:{margins:[0,0,0,0],flow:'reflowable',writing:'horizontal',font_family:'Noto Serif CJK JP',measurement_marker:true}});
 let replies=fixture.bridge.drain();
 assert.equal(replies.find(e=>e.type==='pagination').pages,2);
 assert.equal(fixture.marker(),'rgb(16,16,192)');
@@ -154,11 +184,11 @@ assert.equal(fixture.family(),selectedFamily);assert.equal(fixture.weight(),sele
 // The counter uses the same factory with its own iframe view. Neither computed
 // families nor the iframe FontFaceSet may be borrowed from the visible book.
 const counterFont=documentFixture({authorFamily:'Counter Book, serif'});
-await counterFont.bridge.dispatch({type:'configure',revision:50,chapter:8,nodes:[],options:{margins:[0,0,0,0],flow:'reflowable',writing:'horizontal',font_family:'Noto Sans CJK JP',pagination_only:true}});
+await counterFont.bridge.dispatch({type:'configure',revision:50,chapter:8,nodes:textBindings,options:{margins:[0,0,0,0],flow:'reflowable',writing:'horizontal',font_family:'Noto Sans CJK JP',pagination_only:true}});
 assert.ok(counterFont.bridge.drain().some(e=>e.type==='pagination'));
 assert.equal(counterFont.family(),'"Noto Sans CJK JP", Counter Book, serif');assert.equal(fixture.family(),selectedFamily);
 const embeddedCounter=documentFixture({authorFamily:'Counter Embedded Face',bodyFamily:'serif',faces:['Counter Embedded Face']});
-await embeddedCounter.bridge.dispatch({type:'configure',revision:51,chapter:9,nodes:[],options:{margins:[0,0,0,0],flow:'reflowable',writing:'horizontal',font_family:'Noto Sans CJK JP',pagination_only:true}});
+await embeddedCounter.bridge.dispatch({type:'configure',revision:51,chapter:9,nodes:textBindings,options:{margins:[0,0,0,0],flow:'reflowable',writing:'horizontal',font_family:'Noto Sans CJK JP',pagination_only:true}});
 assert.ok(embeddedCounter.bridge.drain().some(e=>e.type==='pagination'));
 assert.equal(embeddedCounter.family(),'Counter Embedded Face','an iframe-only embedded symbol face remains authored');
 for(const [request_id,offset] of [[1,0],[2,3],[3,0],[4,3]]){
@@ -169,6 +199,22 @@ for(const [request_id,offset] of [[1,0],[2,3],[3,0],[4,3]]){
 await fixture.bridge.dispatch({type:'locate',revision:30,request_id:5,location:{chapter:0,node:4,offset:6},fallback_page:0});
 assert.equal(fixture.bridge.drain()[0].page,1);
 assert.equal(fixture.marker(),'rgb(48,16,192)','source-follow page changes update the painted marker without an extra Position reply');
+const clickAt=async(x,y)=>{
+    await fixture.bridge.dispatch({type:'hit_test',revision:30,request_id:87,x,y});
+    return fixture.bridge.drain()[0];
+};
+const last=await clickAt(31.75,24);
+assert.deepEqual([last.request_id,last.chapter,last.page,last.location.offset],[87,0,1,6]);
+fixture.selectElement();
+const wrapperHit=await clickAt(29,24);
+assert.deepEqual([wrapperHit.selection_start.node,wrapperHit.selection_start.offset,wrapperHit.selection_end.node,wrapperHit.selection_end.offset,wrapperHit.text],[4,0,4,9,'甲乙丙']);
+fixture.select(1,3);
+const selectionHit=await clickAt(29,24);
+assert.deepEqual([selectionHit.selection_start.offset,selectionHit.selection_end.offset,selectionHit.text],[3,9,'乙丙']);
+fixture.select(0,2);
+assert.equal((await clickAt(29,24)).text,'','selection ending at the clicked glyph is outside');
+assert.equal((await clickAt(55,24)).location,null,'a caret snapped from the page margin is not a glyph');
+assert.equal((await clickAt(25,44)).location,null,'line spacing is not clickable text');
 await fixture.bridge.dispatch({type:'locate',revision:30,request_id:6,location:{chapter:0,node:4,offset:6},fallback_page:0,page_step:2});
 assert.equal(fixture.bridge.drain()[0].page,0,'the leading spread pane stays aligned when speech is on its second page');
 assert.equal(fixture.marker(),'rgb(16,16,192)','the marker follows the confirmed leading page of a prose spread');
@@ -183,11 +229,11 @@ fixture.bridge.drain();
 await fixture.bridge.dispatch({type:'locate',revision:30,request_id:80,location:{chapter:0,node:4,offset:6},fallback_page:1});
 assert.equal(fixture.bridge.drain().length,0,'a previous chapter/revision cannot locate the newly configured document');
 const imageFixture=documentFixture({imageOnly:true});
-await imageFixture.bridge.dispatch({type:'configure',revision:40,chapter:2,nodes:[],options:{margins:[0,0,0,0],flow:'fixed',pagination_only:true}});
+await imageFixture.bridge.dispatch({type:'configure',revision:40,chapter:2,nodes:imageBindings,options:{margins:[0,0,0,0],flow:'fixed',pagination_only:true}});
 imageFixture.bridge.drain();assert.equal(imageFixture.decodes(),0,'confirmed image dimensions do not require counter bitmap decoding');
 await imageFixture.bridge.dispatch({type:'locate',revision:40,request_id:20,location:{chapter:2,node:4294967295,offset:0},fallback_page:19});
 replies=imageFixture.bridge.drain();assert.equal(replies[0].type,'located');assert.equal(replies[0].found,false);assert.equal(replies[0].page,0);assert.ok(replies[0].start,'image-only pages retain a real DOM page anchor');
 const brokenFixture=documentFixture({imageOnly:true,broken:true});
-await brokenFixture.bridge.dispatch({type:'configure',revision:41,chapter:0,nodes:[],options:{margins:[0,0,0,0],flow:'fixed',pagination_only:true}});
+await brokenFixture.bridge.dispatch({type:'configure',revision:41,chapter:0,nodes:imageBindings,options:{margins:[0,0,0,0],flow:'fixed',pagination_only:true}});
 assert.equal(brokenFixture.decodes(),1);assert.ok(brokenFixture.bridge.drain().some(e=>e.type==='error'&&/decoded/.test(e.message)),'real image load failures remain errors');
 console.log('navigator follow: correlated replies, same-page boundaries, spreads, legacy/image fallback and counter decode checks passed');

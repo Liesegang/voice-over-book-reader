@@ -1276,7 +1276,7 @@ mod page_reply_tests {
 
     #[test]
     fn older_normal_drain_cannot_bypass_the_keyed_page_completion_slot() {
-        let events = r#"[{"type":"position","revision":9,"chapter":0,"page":0,"pages":5,"start":null},{"type":"hit","revision":9,"location":null},{"type":"invalidated","revision":9,"reason":"viewport_changed"}]"#;
+        let events = r#"[{"type":"position","revision":9,"chapter":0,"page":0,"pages":5,"start":null},{"type":"hit","revision":9,"request_id":2,"chapter":0,"page":0,"location":null,"text":""},{"type":"invalidated","revision":9,"reason":"viewport_changed"}]"#;
         assert_eq!(decode_drain_events(events, false).unwrap().len(), 3);
         let pending = decode_drain_events(events, true).unwrap();
         assert_eq!(pending.len(), 2);

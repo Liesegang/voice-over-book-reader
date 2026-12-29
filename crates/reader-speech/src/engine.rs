@@ -273,6 +273,7 @@ impl Playing {
         speed: f32,
         player: &Player,
         generation: u64,
+        paused: bool,
     ) -> Result<Self> {
         let source_offset = source_offset.min(original.samples.len() as u64);
         let (device_audio, map) = render_audio(
@@ -282,7 +283,7 @@ impl Playing {
             player.sample_rate,
         )?;
         let device_len = device_audio.len() as u64;
-        player.play(device_audio, generation);
+        player.play(device_audio, generation, paused);
         tracing::info!(target: "vobr_perf", phase = "speech_audio_submitted", generation, samples = device_len, device_rate = player.sample_rate, speed);
         Ok(Self {
             generation,
@@ -567,11 +568,17 @@ fn run(
                 }
                 if active.is_some() {
                     state(&events, generation, SpeechState::Playing);
+                } else if generation != 0 {
+                    state(&events, generation, SpeechState::Preparing);
                 }
             }
+            Ok(Command::Speed(speed)) if config.speed == speed => {}
             Ok(Command::Speed(speed)) => {
                 config.speed = speed;
                 if let (Some(old), Some(player)) = (active.take(), player.as_ref()) {
+                    // The callback must not advance through a page boundary
+                    // while the remainder is being stretched from this sample.
+                    player.pause();
                     let source_position = old.source_position(player);
                     match Playing::begin(
                         old.original,
@@ -579,12 +586,11 @@ fn run(
                         speed,
                         player,
                         old.generation,
+                        paused,
                     ) {
-                        Ok(new) => {
+                        Ok(mut new) => {
+                            new.last_boundary = old.last_boundary;
                             active = Some(new);
-                            if paused {
-                                player.pause();
-                            }
                         }
                         Err(error) => fail_playback!(error),
                     }
@@ -694,12 +700,9 @@ fn run(
                     }
                 }
                 let output = player.as_ref().unwrap();
-                match Playing::begin(audio, 0, config.speed, output, generation) {
+                match Playing::begin(audio, 0, config.speed, output, generation, paused) {
                     Ok(playing) => {
                         active = Some(playing);
-                        if paused {
-                            output.pause();
-                        }
                         state(
                             &events,
                             generation,
@@ -767,7 +770,9 @@ fn chunks(units: Vec<SpeechUnit>) -> Vec<Chunk> {
                     count = 0;
                 }
                 let part = &unit.text[beginning..end];
-                if !part.trim().is_empty() {
+                // The reader keeps standalone spaces only when they are
+                // inside a dictionary phrase split by markup or ruby.
+                if !part.trim().is_empty() || (!chunk.units.is_empty() && !part.contains('\n')) {
                     let id = chunk.translation.len() as u64;
                     chunk.units.push(SpeechUnit {
                         id,
@@ -872,10 +877,10 @@ fn synthesize_jobs_with_factory(
             let target = if !reached_target {
                 let (id, byte) = job.target.unwrap();
                 let found = chunk.translation.iter().enumerate().find_map(|(i, t)| {
-                    (t.original_id == id
-                        && t.byte_offset <= byte
-                        && byte < t.byte_offset + chunk.units[i].text.len())
-                    .then(|| (i, byte - t.byte_offset))
+                    // A whitespace-only fragment (e.g. a leading newline)
+                    // has no audio. Seek forward, never back to the chapter head.
+                    (t.original_id == id && byte < t.byte_offset + chunk.units[i].text.len())
+                        .then(|| (i, byte.saturating_sub(t.byte_offset)))
                 });
                 let Some(target) = found else {
                     continue;
@@ -893,11 +898,8 @@ fn synthesize_jobs_with_factory(
             if cancel.is_cancelled() {
                 break;
             }
-            if job.prefetch_ticket.is_some() {
-                if prefetched == 3 {
-                    break;
-                }
-                prefetched += 1;
+            if job.prefetch_ticket.is_some() && prefetched == 3 {
+                break;
             }
             let result = (|| -> Result<SynthesizedAudio> {
                 let progress = |text| {
@@ -970,6 +972,7 @@ fn synthesize_jobs_with_factory(
             }
             match result {
                 Ok(audio) => {
+                    prefetched += 1;
                     if job.playback {
                         match PreparedAudio::new(&job.config.cache_dir, &audio) {
                             Ok(prepared) => {
@@ -994,6 +997,11 @@ fn synthesize_jobs_with_factory(
                         }
                     }
                 }
+                // Run this after pronunciation overrides and point-seek
+                // trimming. A dictionary may give an isolated symbol a voice.
+                Err(error) if error.is::<crate::aivis_japanese::NonSpeech>() => {
+                    tracing::debug!(target: "vobr_perf", phase = "speech_separator", generation = job.generation);
+                }
                 Err(error) => {
                     succeeded = false;
                     if job.playback {
@@ -1009,7 +1017,7 @@ fn synthesize_jobs_with_factory(
         if !cancel.is_cancelled() {
             if job.playback {
                 let _ = output.send(Produced::Done(job.generation));
-            } else if succeeded {
+            } else if succeeded && prefetched > 0 {
                 let _ = output.send(Produced::Progress(
                     job.generation,
                     "音声の先読みが完了しました".into(),
@@ -1243,6 +1251,28 @@ mod tests {
                 .is_err()
         );
         assert!(received.try_recv().is_err());
+    }
+    #[test]
+    fn registered_phrase_with_an_internal_space_seeks_to_the_first_ruby() {
+        let units = ["東", " ", "京", "駅。"]
+            .into_iter()
+            .enumerate()
+            .map(|(i, s)| SpeechUnit {
+                id: 21 + i as u64,
+                text: s.into(),
+            })
+            .collect();
+        let list = chunks(units);
+        let chunk = &list[0];
+        let rules = [("東 京".into(), "とうきょう".into())].into();
+        let index = chunk
+            .translation
+            .iter()
+            .position(|t| t.original_id == 23)
+            .unwrap();
+        let (start, byte) =
+            crate::pronunciations::pronunciation_target(&chunk.units, &rules, index, 0);
+        assert_eq!((chunk.translation[start].original_id, byte), (21, 0));
     }
     #[test]
     fn sentence_chunks_preserve_source_byte_offsets() {

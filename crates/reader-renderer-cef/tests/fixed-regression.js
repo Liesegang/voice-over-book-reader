@@ -2,7 +2,8 @@
 const check=(ok,message)=>{if(!ok)throw Error(message);},b=globalThis.__vobrBook,near=(a,c)=>Math.abs(a-c)<.1;
 const options={flow:'fixed',writing:'author',margins:[17,31,47,59],font_family:null,font_size:null,line_height:null,letter_spacing:null,ruby_scale:null,show_ruby:true,fixed_viewport:[320,480]};
 const ids=b.testing.originalNodes.length;
-await b.dispatch({type:'configure',revision:1,chapter:2,nodes:[],options});let events=b.drain();
+const bindings=b.testing.originalNodes.map(({path,dom,text},node)=>({path,node,tag:dom.localName?.toLowerCase(),text}));
+await b.dispatch({type:'configure',revision:1,chapter:2,nodes:bindings,options});let events=b.drain();
 check(!events.some(e=>e.type==='error'),JSON.stringify(events));check(events.some(e=>e.type==='pagination'&&e.pages===1),'Fixed count remains one');
 const root=document.documentElement,box=root.getBoundingClientRect(),[t,r,d,l]=options.margins;
 const aw=innerWidth-l-r,ah=innerHeight-t-d,scale=Math.min(aw/320,ah/480);

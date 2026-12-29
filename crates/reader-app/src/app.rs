@@ -169,7 +169,16 @@ fn narration_texts<'a>(
         .into_iter()
         .zip(original)
         .map(|(atom, custom)| {
-            if custom {
+            // Emphasis dots and other decorative ruby are not readings.
+            if !custom && atom.spoken_text().trim().is_empty() {
+                ""
+            } else if custom
+                || (atom
+                    .ruby
+                    .as_ref()
+                    .is_some_and(|ruby| !ruby.chars().any(char::is_alphanumeric))
+                    && atom.text.chars().any(char::is_alphanumeric))
+            {
                 atom.text.as_str()
             } else {
                 atom.spoken_text()
@@ -200,7 +209,7 @@ fn chapter_narration(
         .zip(narration_texts(chapter, rules))
         .enumerate()
     {
-        if atom.locator_at(0).is_none() || text.trim().is_empty() {
+        if atom.locator_at(0).is_none() || text.is_empty() {
             continue;
         }
         let id = layout::unit_id(chapter.id, index);
@@ -295,6 +304,8 @@ pub struct ReaderApp {
     chapter: usize,
     page: usize,
     layout: BookLayout,
+    /// Confirmed source anchors only; EPUB geometry stays in Chromium.
+    chromium_starts: Arc<[Option<Locator>]>,
     layout_key: String,
     layout_revision: u64,
     composed_frame: Option<ComposedFrame>,
@@ -303,6 +314,8 @@ pub struct ReaderApp {
     annotations: Arc<Vec<reader_library::Annotation>>,
     annotations_updated: Option<Instant>,
     pending_restore: Option<Locator>,
+    legacy_restore: Option<Locator>,
+    protect_position: bool,
     resume_locator: Option<Locator>,
     open_generation: u64,
     follow_playback: bool,
@@ -417,7 +430,7 @@ impl ReaderApp {
         let mut app = Self {
             perf_driver: crate::cef_perf::PerfDriver::from_args(args),
             speech_smoke,
-            cef_reader: if !cfg!(test) && !args.iter().any(|a| a == "--native-renderer") {
+            cef_reader: if !cfg!(test) {
                 cc.wgpu_render_state.clone().map(cef_reader::CefReader::new)
             } else {
                 None
@@ -501,6 +514,7 @@ impl ReaderApp {
             chapter: 0,
             page: 0,
             layout: BookLayout::default(),
+            chromium_starts: Arc::default(),
             layout_key: String::new(),
             layout_revision: 0,
             composed_frame: None,
@@ -509,6 +523,8 @@ impl ReaderApp {
             annotations: Arc::new(Vec::new()),
             annotations_updated: None,
             pending_restore: None,
+            legacy_restore: None,
+            protect_position: false,
             resume_locator: None,
             open_generation: 0,
             follow_playback: true,
@@ -799,6 +815,7 @@ impl ReaderApp {
         Ok(())
     }
     fn open_path(&mut self, path: PathBuf) {
+        self.persist_position();
         if let Some(reader) = self.cef_reader.as_mut() {
             reader.close_book();
         }
@@ -808,14 +825,12 @@ impl ReaderApp {
                 .iter()
                 .any(|value| extension.eq_ignore_ascii_case(value))
         }) {
-            self.persist_position();
             self.stop_speech();
             self.audiobook.open(path);
             self.screen = Screen::Audiobook;
             return;
         }
         self.audiobook.stop();
-        self.persist_position();
         self.stop_speech();
         self.pending_center_tap = None;
         self.pagination_epoch
@@ -846,7 +861,7 @@ impl ReaderApp {
         self.last_reader_error = None;
         self.screen = Screen::Reader;
         self.focus = true;
-        self.layout = BookLayout::default();
+        self.reset_book_pages();
         self.composed_frame = None;
         self.layout_key.clear();
         let tx = self.tx.clone();
@@ -1089,6 +1104,11 @@ impl ReaderApp {
                                 .unload_chapters_except(&[self.chapter, self.chapter + 1]);
                         }
                     }
+                    // A prefetched chapter may have arrived before the
+                    // foreground request was sent. Both paths must validate.
+                    if index == self.chapter {
+                        self.check_legacy_restore();
+                    }
                 }
                 Work::Search {
                     book_generation,
@@ -1118,19 +1138,26 @@ impl ReaderApp {
                     let linked = self
                         .shelf
                         .iter()
-                        .find(|entry| same_path(&entry.epub_path, &path))
+                        .find(|entry| {
+                            same_path(&entry.epub_path, &path)
+                                && (book.epub.is_none()
+                                    || entry.source != reader_library::BookSource::Imported
+                                    || entry.id == book.content_identity())
+                        })
                         .cloned();
                     if let Some(entry) = &linked {
                         book.id = entry.id.clone();
                     }
                     self.book = book;
+                    self.legacy_restore = None;
+                    self.protect_position = false;
                     self.pending_book_seek = None;
                     self.pending_page_index = None;
                     self.path = Some(path.clone());
                     self.chapter = 0;
                     self.page = 0;
                     self.layout_key.clear();
-                    self.layout = BookLayout::default();
+                    self.reset_book_pages();
                     self.composed_frame = None;
                     self.pending_restore = None;
                     self.resume_locator = None;
@@ -1162,7 +1189,13 @@ impl ReaderApp {
                     // chapter. Existing entries need no cover extraction or
                     // repeated import writes just to resume reading.
                     if let Ok(Some(position)) = self.store.position(&self.book.id) {
-                        self.restore_locator(position.locator);
+                        self.shelf_progress
+                            .insert(self.book.id.clone(), position.progress);
+                        self.restore_saved(
+                            position.locator,
+                            position.epub_source.as_deref(),
+                            false,
+                        );
                     }
                     if linked.is_none() {
                         self.pending_registration = Some((self.book.clone(), path.clone()));
@@ -1227,12 +1260,67 @@ impl ReaderApp {
             }
         }
     }
+    fn epub_source(&self) -> Option<String> {
+        self.book
+            .epub
+            .as_ref()
+            .map(|_| format!("source-v1:{}", self.book.content_identity()))
+    }
+    fn restore_saved(&mut self, locator: Locator, source: Option<&str>, bookmark: bool) {
+        if locator.chapter as usize >= self.book.chapters.len()
+            || (source.is_some() && self.epub_source().as_deref() != source)
+        {
+            if !bookmark {
+                self.protect_position = true;
+            }
+            self.notify("保存時と本文が異なるため、元の位置を保持しました");
+            return;
+        }
+        if bookmark {
+            self.jump_to_locator(locator);
+        } else {
+            self.restore_locator(locator);
+        }
+        if source.is_none() && self.book.epub.is_some() {
+            self.legacy_restore = Some(locator);
+            self.check_legacy_restore();
+        }
+    }
+    fn check_legacy_restore(&mut self) {
+        let Some(loc) = self.legacy_restore else {
+            return;
+        };
+        if self.pending_restore != Some(loc) {
+            self.legacy_restore = None;
+            return;
+        }
+        if !self.book.chapters[self.chapter].loaded {
+            return;
+        }
+        self.legacy_restore = None;
+        if self
+            .book
+            .legacy_epub_collision(loc)
+            .unwrap_or_else(|error| {
+                tracing::warn!(%error, "Could not verify unversioned reading position");
+                true
+            })
+        {
+            // The old native and DOM counters could name different, valid
+            // words. A chapter fallback is not evidence for rewriting either.
+            self.pending_restore = None;
+            self.resume_locator = None;
+            self.protect_position = true;
+            self.notify("旧版の位置を特定できないため、元の記録を保持して章頭を表示します");
+        }
+    }
     fn restore_locator(&mut self, locator: Locator) {
         self.selection_anchor = None;
         self.persist_position();
         self.follow_playback = false;
         self.pending_center_tap = None;
         self.chapter = (locator.chapter as usize).min(self.book.chapters.len().saturating_sub(1));
+        self.chromium_starts = Arc::default();
         self.chapter_loading = None;
         self.page = 0;
         self.layout_key.clear();
@@ -1241,17 +1329,34 @@ impl ReaderApp {
         self.pending_page_index = None;
         self.pending_page_fraction = None;
         self.pending_fragment = None;
+        self.legacy_restore = None;
         self.pending_restore = Some(locator);
         self.resume_locator = Some(locator);
     }
+    fn reset_book_pages(&mut self) {
+        self.layout = BookLayout::default();
+        self.chromium_starts = Arc::default();
+    }
+
+    fn chapter_page_count(&self) -> usize {
+        if self.book.epub.is_some() {
+            self.chromium_starts.len()
+        } else {
+            self.layout.pages.len()
+        }
+    }
+
+    fn page_anchor(&self, page: usize) -> Option<Locator> {
+        if self.book.epub.is_some() {
+            self.chromium_starts.get(page).copied().flatten()
+        } else {
+            self.layout.pages.get(page)?.first_locator()
+        }
+    }
+
     fn current_book_locator(&self) -> Option<Locator> {
         (!self.layout_key.is_empty())
-            .then(|| {
-                self.layout
-                    .pages
-                    .get(self.page)
-                    .and_then(|page| page.first_locator())
-            })
+            .then(|| self.page_anchor(self.page))
             .flatten()
             .filter(|loc| loc.chapter as usize == self.chapter)
             .or(self.pending_restore)
@@ -1283,13 +1388,19 @@ impl ReaderApp {
         self.restore_locator(locator);
     }
     fn persist_position(&mut self) {
+        if self.protect_position || self.legacy_restore.is_some() {
+            return;
+        }
         let _persist = crate::latency::span("reading_position_persist", self.open_generation);
-        if let Some(locator) = self
-            .cef_reader
-            .as_ref()
-            .and_then(|reader| reader.confirmed_location(self.chapter, self.page))
-            .or_else(|| self.layout.pages.get(self.page)?.first_locator())
-        {
+        // A requested page is not a confirmed position while Chromium reflows.
+        let locator = if self.book.epub.is_some() {
+            self.cef_reader
+                .as_ref()
+                .and_then(|reader| reader.confirmed_location(self.chapter, self.page))
+        } else {
+            self.page_anchor(self.page)
+        };
+        if let Some(locator) = locator {
             let progress = self
                 .page_numbers()
                 .map(|(_, end, total)| end as f32 / total.max(1) as f32)
@@ -1302,6 +1413,7 @@ impl ReaderApp {
             let _ = self.store.save_position(&ReadingPosition {
                 book_id: self.book.id.clone(),
                 locator,
+                epub_source: self.epub_source(),
                 progress,
                 updated_at: unix_millis(),
             });
@@ -1325,12 +1437,14 @@ impl ReaderApp {
         }
         self.selection_anchor = None;
         let old_chapter = self.chapter;
+        let old_page = self.page;
         self.pending_center_tap = None;
         self.pending_page_turn = None;
         self.resume_locator = None;
         self.follow_playback = false;
+        let page_count = self.chapter_page_count();
         let atomic = crate::reading_surface::is_image_chapter(&self.book.chapters[self.chapter])
-            && self.layout.pages.len() == 1;
+            && page_count == 1;
         if atomic {
             let target = if forward {
                 self.chapter
@@ -1352,8 +1466,9 @@ impl ReaderApp {
             }
             self.persist_position();
             self.chapter = target;
+            self.protect_position = false;
             self.page = 0;
-            self.layout = BookLayout::default();
+            self.reset_book_pages();
             self.composed_frame = None;
             self.layout_key.clear();
             self.selected = None;
@@ -1364,12 +1479,12 @@ impl ReaderApp {
         let window = crate::reading_surface::page_window(
             &self.book.chapters[self.chapter],
             self.page,
-            self.layout.pages.len(),
+            page_count,
             self.spread_pages,
             self.next_to_left(),
         );
         if forward {
-            if window.end < self.layout.pages.len() {
+            if window.end < page_count {
                 self.page = window.end;
             } else if self.chapter + 1 < self.book.chapters.len() {
                 self.persist_position();
@@ -1381,7 +1496,7 @@ impl ReaderApp {
             self.page = crate::reading_surface::page_window(
                 &self.book.chapters[self.chapter],
                 self.page - 1,
-                self.layout.pages.len(),
+                page_count,
                 self.spread_pages,
                 self.next_to_left(),
             )
@@ -1393,20 +1508,22 @@ impl ReaderApp {
             self.layout_key.clear();
         }
         self.selected = None;
+        if (old_chapter, old_page) != (self.chapter, self.page) {
+            self.protect_position = false;
+        }
         if old_chapter != self.chapter {
-            self.layout = BookLayout::default();
+            self.reset_book_pages();
             self.composed_frame = None;
             self.pending_restore = None;
         }
         self.persist_position();
     }
     fn add_bookmark(&mut self) {
-        let locator = self.selected.as_ref().map(|h| h.locator).or_else(|| {
-            self.layout
-                .pages
-                .get(self.page)
-                .and_then(|p| p.first_locator())
-        });
+        let locator = self
+            .selected
+            .as_ref()
+            .map(|h| h.locator)
+            .or_else(|| self.page_anchor(self.page));
         if let Some(locator) = locator {
             let label = self
                 .book
@@ -1414,7 +1531,8 @@ impl ReaderApp {
                 .get(self.chapter)
                 .map(|c| c.title.clone())
                 .unwrap_or_default();
-            let bookmark = Bookmark::new(&self.book.id, locator, label);
+            let mut bookmark = Bookmark::new(&self.book.id, locator, label);
+            bookmark.epub_source = self.epub_source();
             match self.store.save_bookmark(&bookmark) {
                 Ok(()) => self.notify("ブックマークを追加しました"),
                 Err(e) => self.notify(e.to_string()),
@@ -1510,7 +1628,11 @@ impl ReaderApp {
                             if icons::label(ui, vec2(width, 30.), &bookmark.label, Sense::click())
                                 .clicked()
                             {
-                                self.jump_to_locator(bookmark.locator);
+                                self.restore_saved(
+                                    bookmark.locator,
+                                    bookmark.epub_source.as_deref(),
+                                    true,
+                                );
                             }
                             if icons::button(ui, Icon::Close, "ブックマークを削除", false, p.accent)
                                 .clicked()
@@ -2473,8 +2595,12 @@ impl ReaderApp {
             return;
         }
         self.failed_chapter = None;
-        if self.cef_reader.is_some() && self.book.epub.is_some() {
-            self.chromium_reader(ui, p);
+        if self.book.epub.is_some() {
+            if self.cef_reader.is_some() {
+                self.chromium_reader(ui, p, None);
+            } else {
+                self.notify_reader_error("EPUB の表示には Chromium が必要です".into());
+            }
             return;
         }
         let rect = ui.available_rect_before_wrap();
@@ -3400,22 +3526,52 @@ impl ReaderApp {
         if let Some(speech) = &self.speech {
             let _ = speech.set_speed(self.settings.tts.speed);
         }
-        self.speech_sources.clear();
+        if hit.is_none()
+            && self.book.epub.is_some()
+            && self
+                .cef_reader
+                .as_ref()
+                .is_none_or(|reader| !reader.turn_ready())
+        {
+            self.notify("ページの表示後に読み上げを開始してください");
+            return;
+        }
         let hit = hit.or_else(|| self.speech_start_hit());
-        let chapter = &self.book.chapters[self.chapter];
+        if hit.is_none() && self.book.epub.is_some() {
+            self.notify("この位置以降に読み上げる本文がありません");
+            return;
+        }
+        let chapter_index = hit
+            .as_ref()
+            .map_or(self.chapter, |hit| hit.locator.chapter as usize);
+        let Some(chapter) = self
+            .book
+            .chapters
+            .get(chapter_index)
+            .filter(|chapter| chapter.loaded)
+        else {
+            self.notify("読み上げる章を開いてから位置を選んでください");
+            return;
+        };
         let ChapterNarration {
             units,
             start_index,
             byte_offset,
         } = chapter_narration(chapter, &self.settings.tts.pronunciations, hit.as_ref());
+        if units.is_empty()
+            || hit
+                .as_ref()
+                .is_some_and(|hit| units[start_index].id != hit.unit_id)
+        {
+            self.notify("読み上げる本文がありません");
+            return;
+        }
+        let unit_id = units[start_index].id;
+        self.speech_sources.clear();
         let atoms = chapter.atoms();
         for unit in &units {
             let index = (unit.id & 0xFFFF_FFFF) as usize;
             self.speech_sources.insert(unit.id, atoms[index].clone());
-        }
-        if units.is_empty() {
-            self.notify("読み上げる本文がありません");
-            return;
         }
         match self
             .speech
@@ -3424,12 +3580,15 @@ impl ReaderApp {
             .speak_at(units, start_index, byte_offset)
         {
             Ok(generation) => {
+                tracing::info!(target: "vobr_perf", phase="speech_point_request", generation,
+                    chapter=chapter_index, unit=unit_id, byte_offset, speed=self.settings.tts.speed);
                 self.speech_generation = generation;
                 self.selected = None;
+                self.spoken_range = None;
                 self.speech_state = "準備中".into();
                 self.speaking = true;
                 self.follow_playback = self.settings.tts.auto_follow;
-                self.feed_remaining_chapters(generation, self.chapter + 1);
+                self.feed_remaining_chapters(generation, chapter_index + 1);
             }
             Err(e) => self.notify(e.to_string()),
         }
@@ -3447,13 +3606,33 @@ impl ReaderApp {
             self.start_speech(self.selected.clone());
         }
     }
+    fn finish_speech_follow(&mut self) {
+        if self.follow_playback
+            && self.settings.tts.auto_follow
+            && self.pending_page_index.is_none()
+            && self.pending_page_fraction.is_none()
+            && let Some((start, _)) = self.spoken_range
+            && start.chapter as usize == self.chapter
+            && self
+                .cef_reader
+                .as_ref()
+                .is_some_and(|reader| reader.follow_pending(self.chapter))
+        {
+            self.pending_restore = Some(start);
+        }
+        self.spoken_range = None;
+    }
     fn stop_speech(&mut self) {
+        self.point_tool = false;
+        if let Some(reader) = self.cef_reader.as_mut() {
+            reader.cancel_speech_hit();
+        }
         if let Some(speech) = &self.speech {
             speech.stop();
             self.speech_generation = speech.generation();
         }
         self.speaking = false;
-        self.spoken_range = None;
+        self.finish_speech_follow();
         self.speech_state.clear();
         self.speech_progress.clear();
     }
@@ -3480,7 +3659,7 @@ impl ReaderApp {
                     }
                     .into();
                     if matches!(state, SpeechState::Finished | SpeechState::Stopped) {
-                        self.spoken_range = None;
+                        self.finish_speech_follow();
                         if self.voice_preview {
                             self.voice_preview = false;
                             if let Some(speech) = &self.speech {
@@ -3522,6 +3701,8 @@ impl ReaderApp {
         }
     }
     fn apply_spoken_range(&mut self, start: Locator, end: Locator, chromium: bool) {
+        tracing::debug!(target: "vobr_perf", phase="speech_boundary", generation=self.speech_generation,
+            chapter=start.chapter, node=start.node, offset=start.offset, end_node=end.node, end_offset=end.offset);
         self.resume_locator = Some(start);
         self.spoken_range = Some((start, end));
         if !(self.settings.tts.auto_follow && self.follow_playback) {
@@ -3529,15 +3710,17 @@ impl ReaderApp {
         }
         if self.chapter != start.chapter as usize {
             self.persist_position();
+            self.selected = None;
+            self.selection_anchor = None;
+            self.legacy_restore = None;
             self.chapter = start.chapter as usize;
             self.page = 0;
-            self.layout = BookLayout::default();
+            self.reset_book_pages();
             self.composed_frame = None;
             self.layout_key.clear();
             self.pending_restore = Some(start);
         }
-        // Chromium's compatibility layout contains one start anchor per page,
-        // not native hit geometry. Only its correlated DOM result may move it.
+        // Only a correlated DOM result can move an EPUB page.
         if chromium {
             if self.layout_key.is_empty() && self.pending_restore.is_some() {
                 self.pending_restore = Some(start);
@@ -3845,7 +4028,7 @@ impl eframe::App for ReaderApp {
             && !self.opening
             && self.chapter_loading.is_none()
             && !self.layout_key.is_empty()
-            && !self.layout.pages.is_empty()
+            && self.chapter_page_count() != 0
             && (!self.book.epub.is_some()
                 || self
                     .cef_reader
@@ -4053,7 +4236,7 @@ impl eframe::App for ReaderApp {
         }
         if self.screen == Screen::Reader
             && !self.opening
-            && !self.layout.pages.is_empty()
+            && self.chapter_page_count() != 0
             && (self.book.epub.is_none()
                 || self
                     .cef_reader
@@ -4072,7 +4255,7 @@ impl eframe::App for ReaderApp {
             && !self.busy
             && (self.screen != Screen::Reader
                 || (!self.opening
-                    && !self.layout.pages.is_empty()
+                    && self.chapter_page_count() != 0
                     && self
                         .cef_reader
                         .as_ref()
@@ -4119,7 +4302,7 @@ impl eframe::App for ReaderApp {
                 );
             }
             let ready = !self.opening
-                && !self.layout.pages.is_empty()
+                && self.chapter_page_count() != 0
                 && (!chromium
                     || self
                         .cef_reader
@@ -4332,6 +4515,9 @@ impl ReaderApp {
             return;
         };
         let hit = self.speech_start_hit();
+        if hit.is_none() && self.book.epub.is_some() {
+            return;
+        }
         let ChapterNarration {
             units,
             start_index,
@@ -4355,7 +4541,7 @@ impl ReaderApp {
             || self.speaking
             || self.voice_preview
             || self.opening
-            || self.layout.pages.is_empty()
+            || self.chapter_page_count() == 0
             || self.layout_key.is_empty()
             || self.chapter_loading.is_some()
             || !self.pending_wheel_turns.is_empty()
@@ -4525,8 +4711,10 @@ impl ReaderApp {
             }
             return;
         };
-        if self.cef_reader.is_some() && self.book.epub.is_some() {
-            self.chromium_auxiliary_popup(ctx, p, &document);
+        if self.book.epub.is_some() {
+            if self.cef_reader.is_some() {
+                self.chromium_auxiliary_popup(ctx, p, &document);
+            }
             return;
         }
         let mut open = true;
@@ -4752,23 +4940,50 @@ impl ReaderApp {
         }
     }
 
-    fn speech_start_hit(&self) -> Option<Hit> {
-        let page = self.layout.pages.get(self.page)?;
-        if self.cef_reader.is_some()
-            && self.book.epub.is_some()
-            && let Some(locator) = self.resume_locator
-            && page.first_locator().is_some_and(|start| start <= locator)
-            && self
-                .layout
-                .pages
-                .get(self.page + 1)
-                .and_then(|page| page.first_locator())
-                .is_none_or(|end| locator < end)
-            && locator.chapter as usize == self.chapter
-            && let Some(hit) = self.chromium_hit(locator, Pos2::ZERO)
-        {
-            return Some(hit);
+    fn first_spoken_hit(&self, start: Locator) -> Option<Hit> {
+        let chapter = self.book.chapters.get(start.chapter as usize)?;
+        for atom in chapter.atoms() {
+            if atom.spoken_text().trim().is_empty() {
+                continue;
+            }
+            for span in &atom.sources {
+                let at = start.max(span.start_locator());
+                if at < span.end_locator() {
+                    return self.chromium_hit(at, Pos2::ZERO);
+                }
+            }
         }
+        None
+    }
+    fn speech_start_hit(&self) -> Option<Hit> {
+        if self.book.epub.is_some() {
+            if let Some(locator) = self.resume_locator
+                && locator.chapter as usize == self.chapter
+                && self
+                    .page_anchor(self.page)
+                    .is_some_and(|start| start <= locator)
+                && self
+                    .page_anchor(
+                        self.page
+                            + if self.cross_chapter_spread {
+                                1
+                            } else {
+                                self.spread_pages.max(1)
+                            },
+                    )
+                    .is_none_or(|end| locator < end)
+            {
+                return self.first_spoken_hit(locator);
+            }
+            let start = *self
+                .chromium_starts
+                .iter()
+                .skip(self.page)
+                .flatten()
+                .next()?;
+            return self.first_spoken_hit(start);
+        }
+        let page = self.layout.pages.get(self.page)?;
         if let Some(locator) = self.resume_locator
             && let Some(hit) = page.hit_for_locator(locator)
         {
@@ -4835,7 +5050,7 @@ impl ReaderApp {
                     .enumerate()
                 {
                     let text = text.to_owned();
-                    if text.trim().is_empty() || atom.locator_at(0).is_none() {
+                    if text.is_empty() || atom.locator_at(0).is_none() {
                         continue;
                     }
                     let id = layout::unit_id(chapter.id, index);
@@ -4899,7 +5114,7 @@ impl ReaderApp {
                 + crate::reading_surface::page_window(
                     &self.book.chapters[self.chapter],
                     self.page,
-                    self.layout.pages.len(),
+                    self.chapter_page_count(),
                     self.spread_pages,
                     self.next_to_left(),
                 )
@@ -5123,8 +5338,10 @@ impl ReaderApp {
         self.pending_page_turn = None;
         self.follow_playback = false;
         self.chapter = index;
+        self.legacy_restore = None;
+        self.protect_position = false;
         self.page = 0;
-        self.layout = BookLayout::default();
+        self.reset_book_pages();
         self.composed_frame = None;
         self.layout_key.clear();
         self.selected = None;

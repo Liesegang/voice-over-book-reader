@@ -22,9 +22,12 @@ pub struct SourceRange {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct NodeBinding {
     pub node: u32,
-    /// childNodes indices beginning at document.documentElement. No wrappers
-    /// are inserted into author content, so CSS child/sibling selectors survive.
+    /// Original element and text-run children from documentElement. Comments
+    /// and processing instructions are not children in the source model.
     pub path: Vec<u32>,
+    pub tag: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ruby_base: Option<(u32, u32)>,
     /// Decoded source text, for validating the XML/DOM mapping before use.
     /// None binds an element (e.g. an inline image), not invented text.
     pub text: Option<String>,
@@ -139,6 +142,7 @@ pub enum Command {
     },
     HitTest {
         revision: Revision,
+        request_id: u64,
         x: f64,
         y: f64,
     },
@@ -217,7 +221,13 @@ pub enum NavigatorEvent {
     },
     Hit {
         revision: Revision,
+        request_id: u64,
+        chapter: u32,
+        page: u32,
         location: Option<SourceLocator>,
+        selection_start: Option<SourceLocator>,
+        selection_end: Option<SourceLocator>,
+        text: String,
     },
     Rects {
         revision: Revision,

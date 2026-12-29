@@ -353,9 +353,27 @@ impl Block {
     }
 }
 
+/// Identity within one edition and spine document. `id` is the existing
+/// locator node number; `path` addresses original element/text children,
+/// ignoring comments and treating adjacent text/CDATA as a single run.
+/// Text is decoded, before whitespace collapse, ruby or pronunciation rules.
+/// Offsets into a run are UTF-8 bytes, with exclusive range ends.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SourceNode {
+    pub id: u32,
+    pub path: Vec<u32>,
+    pub tag: String,
+    pub text: Option<String>,
+    /// For an rt annotation, the first parent-text node and UTF-8 offset
+    /// of this particular reading, not the first text of the whole ruby.
+    pub ruby_base: Option<(u32, u32)>,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Chapter {
     pub id: u32,
+    #[serde(skip)]
+    pub source_nodes: Arc<[SourceNode]>,
     pub title: String,
     pub href: String,
     pub writing_mode: WritingMode,
@@ -596,6 +614,7 @@ impl Book {
                 }
                 chapter.blocks.clear();
                 chapter.anchors.clear();
+                chapter.source_nodes = Arc::default();
                 chapter.loaded = false;
             }
         }

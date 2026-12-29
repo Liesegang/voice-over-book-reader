@@ -110,6 +110,7 @@ pub(crate) fn open_cbz<R: Read + Seek>(reader: R, path: &Path, id: String) -> Re
                 ..crate::PagePresentation::default()
             },
             id: index as u32,
+            source_nodes: Default::default(),
             title: format!("{} — {}", index + 1, resource),
             href: resource.clone(),
             writing_mode: WritingMode::Horizontal,

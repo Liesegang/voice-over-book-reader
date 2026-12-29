@@ -145,9 +145,12 @@ fn spoken_chapter_transition_keeps_the_latest_source_until_the_dom_is_ready() {
     let next = atoms[0].locator_at(3).unwrap();
     let end = atoms[0].locator_at(6).unwrap();
     fixture.app.book.chapters.push(chapter);
+    fixture.app.selected = fixture.app.layout.pages[0].hits.first().cloned();
+    assert!(fixture.app.selected.is_some());
     fixture.app.follow_playback = true;
     fixture.app.settings.tts.auto_follow = true;
     fixture.app.apply_spoken_range(first, next, true);
+    assert!(fixture.app.selected.is_none());
     assert_eq!((fixture.app.chapter, fixture.app.page), (1, 0));
     assert!(fixture.app.layout.pages.is_empty());
     assert_eq!(fixture.app.pending_restore, Some(first));
@@ -681,6 +684,237 @@ fn latest_book_open_wins_even_when_an_older_worker_finishes_last() {
 }
 
 #[test]
+fn epub_bookmark_cannot_reuse_the_previous_chapters_confirmed_speech_anchor() {
+    let mut fixture = TestApp::new();
+    let path = linked_epub_fixture(fixture.directory.path());
+    let app = &mut fixture.app;
+    app.book = reader_core::open_metadata(&path).unwrap();
+    for index in 0..2 {
+        app.book.chapters[index] = app.book.load_chapter(index).unwrap();
+    }
+    let first = app.book.chapters[0].start_locator().unwrap();
+    let second = app.book.chapters[1].start_locator().unwrap();
+    app.chromium_starts = Arc::from([Some(first)]);
+    assert_eq!(app.speech_start_hit().unwrap().locator, first);
+    app.restore_locator(second);
+    assert!(app.speech_start_hit().is_none());
+    app.add_bookmark();
+    assert!(app.store.bookmarks(&app.book.id).unwrap().is_empty());
+    app.chromium_starts = Arc::from([Some(second)]);
+    assert_eq!(app.speech_start_hit().unwrap().locator, second);
+    app.add_bookmark();
+    assert_eq!(
+        app.store.bookmarks(&app.book.id).unwrap()[0].locator,
+        second
+    );
+}
+
+#[test]
+fn mismatched_edition_and_unversioned_invalid_positions_preserve_original_records() {
+    let mut fixture = TestApp::new();
+    let path = linked_epub_fixture(fixture.directory.path());
+    let app = &mut fixture.app;
+    app.book = reader_core::open(&path).unwrap();
+    app.book.ensure_chapter_loaded(1).unwrap();
+    let at = app.book.chapters[1].start_locator().unwrap();
+    let old = ReadingPosition {
+        book_id: app.book.id.clone(),
+        locator: at,
+        epub_source: Some("source-v1:other-edition".to_owned()),
+        progress: 0.75,
+        updated_at: 42,
+    };
+    app.store.save_position(&old).unwrap();
+    app.restore_saved(at, old.epub_source.as_deref(), false);
+    assert_eq!(app.chapter, 0);
+    assert!(app.protect_position);
+    app.restore_saved(Locator { offset: 1, ..at }, None, true);
+    assert_eq!(app.chapter, 1);
+    assert!(app.pending_restore.is_none());
+    assert!(app.resume_locator.is_none());
+    app.persist_position();
+    let saved = app.store.position(&app.book.id).unwrap().unwrap();
+    assert_eq!((saved.locator, saved.updated_at), (at, 42));
+    app.chromium_starts = Arc::from([Some(at)]);
+    app.add_bookmark();
+    let mark = app.store.bookmarks(&app.book.id).unwrap().pop().unwrap();
+    assert_eq!(mark.epub_source, app.epub_source());
+    app.restore_saved(mark.locator, mark.epub_source.as_deref(), true);
+    assert_eq!(app.pending_restore, Some(at));
+    assert!(app.legacy_restore.is_none());
+}
+
+#[test]
+fn same_path_replacement_cannot_reuse_imported_positions_or_bookmarks() {
+    let mut fixture = TestApp::new();
+    let path = linked_epub_fixture(fixture.directory.path());
+    let app = &mut fixture.app;
+    let mut imported = app.store.import_book(&path).unwrap();
+    let id = imported.id.clone();
+    imported.id = "previous-edition-id".into();
+    let locator = reader_core::open(&path).unwrap().chapters[0]
+        .start_locator()
+        .unwrap();
+    app.store
+        .save_position(&ReadingPosition {
+            book_id: imported.id.clone(),
+            locator,
+            epub_source: None,
+            progress: 0.6,
+            updated_at: 10,
+        })
+        .unwrap();
+    app.store
+        .save_bookmark(&Bookmark::new(&imported.id, locator, "previous"))
+        .unwrap();
+    app.shelf = vec![imported];
+    app.tx
+        .send(Work::Opened {
+            generation: app.open_generation,
+            result: Ok((reader_core::open_metadata(&path).unwrap(), path)),
+        })
+        .unwrap();
+    app.handle_work();
+    assert_eq!(app.book.id, id);
+    assert!(app.pending_restore.is_none());
+    assert!(app.store.bookmarks(&id).unwrap().is_empty());
+    assert_eq!(
+        app.store.bookmarks("previous-edition-id").unwrap()[0].locator,
+        locator
+    );
+    assert_eq!(
+        app.store
+            .position("previous-edition-id")
+            .unwrap()
+            .unwrap()
+            .updated_at,
+        10
+    );
+}
+
+#[test]
+fn prefetched_chapter_validates_a_legacy_bookmark_before_navigation() {
+    let mut fixture = TestApp::new();
+    let path = linked_epub_fixture(fixture.directory.path());
+    let app = &mut fixture.app;
+    app.book = reader_core::open(&path).unwrap();
+    let chapter = app.book.load_chapter(1).unwrap();
+    let invalid = Locator {
+        offset: 1,
+        ..chapter.start_locator().unwrap()
+    };
+    app.restore_saved(invalid, None, true);
+    assert_eq!(app.legacy_restore, Some(invalid));
+    app.tx
+        .send(Work::Chapter {
+            book_generation: app.open_generation,
+            request: 0,
+            index: 1,
+            result: Ok(chapter),
+        })
+        .unwrap();
+    app.handle_work();
+    assert!(app.pending_restore.is_none() && app.legacy_restore.is_none());
+    assert!(app.protect_position);
+}
+
+#[test]
+fn generated_epubs_map_repeated_tagged_words_to_their_own_dictionary_and_speech_ranges() {
+    let mut fixture = TestApp::new();
+    let paragraph =
+        "<p>𠮷😀e\u{301}。日<em>本</em>語。<ruby>東<rt>とう</rt>京<rt>きょう</rt></ruby>駅。</p>";
+    let body = paragraph.repeat(2);
+    for (case, (mime, html)) in [
+        ("text/html", format!("<!doctype html><title>HTML</title><table><tr><td>表</td></tr></table>{body}")),
+        ("application/xhtml+xml", format!("<?xml version='1.0'?><!DOCTYPE html><html xmlns='http://www.w3.org/1999/xhtml'><head/>\n<body>{body}</body></html>")),
+        ("application/xhtml+xml", format!("<!DOCTYPE h:html [<!ENTITY unused 'x'>]><h:html xmlns:h='http://www.w3.org/1999/xhtml'><h:body>{}</h:body></h:html>", body.replace('<', "<h:").replace("<h:/", "</h:"))),
+    ].into_iter().enumerate() {
+        let path = fixture.directory.path().join(format!("matrix-{case}.epub"));
+        let opf = format!("<package><metadata><title>Matrix</title></metadata><manifest><item id='c' href='c.xhtml' media-type='{mime}'/></manifest><spine><itemref idref='c'/></spine></package>");
+        let mut archive = zip::ZipWriter::new(std::fs::File::create(&path).unwrap());
+        for (name, data) in [
+            ("META-INF/container.xml", "<container><rootfiles><rootfile full-path='book.opf'/></rootfiles></container>"),
+            ("book.opf", &opf), ("c.xhtml", &html),
+        ] {
+            archive.start_file(name, zip::write::SimpleFileOptions::default()).unwrap();
+            archive.write_all(data.as_bytes()).unwrap();
+        }
+        drop(archive.finish().unwrap());
+        let app = &mut fixture.app;
+        app.book = reader_core::open(&path).unwrap();
+        let chapter = &app.book.chapters[0];
+        let atoms = chapter.atoms();
+        let mut words = Vec::new();
+        for (i, atom) in atoms.iter().enumerate() {
+            for (offset, ch) in atom.text.char_indices() {
+                let loc = atom.locator_at(offset).unwrap();
+                let hit = app.chromium_hit(loc, Pos2::ZERO).unwrap();
+                assert_eq!((hit.unit_id, hit.offset), (layout::unit_id(0, i), offset));
+                assert_eq!(hit.text, ch.to_string());
+                let text = chapter.source_nodes[loc.node as usize].text.as_deref().unwrap();
+                assert_eq!(text[loc.offset as usize..].chars().next(), Some(ch));
+                if ch == '本' {
+                    let word = reader_core::word_at(chapter, loc).unwrap().unwrap();
+                    assert_eq!(word.text, "日本語");
+                    assert!(word.start.node < loc.node && loc.node < word.end.node);
+                    words.push(word);
+                }
+            }
+        }
+        assert_eq!(words.len(), 2);
+        assert!(words[0].end < words[1].start);
+        let hit = app.chromium_hit(words[1].start, Pos2::ZERO).unwrap();
+        let rules = [("東京駅".into(), "とうきょうえき".into())].into_iter().collect();
+        let plan = chapter_narration(chapter, &rules, Some(&hit));
+        assert_eq!(plan.units[plan.start_index].id, hit.unit_id);
+        assert_eq!(plan.byte_offset, "𠮷😀e\u{301}。".len());
+        let tail = plan.units[plan.start_index..].iter().map(|unit| unit.text.as_str()).collect::<String>();
+        assert_eq!(&tail[plan.byte_offset..], "日本語。東京駅。");
+        assert_eq!(chapter.source_nodes.iter().filter(|node| node.ruby_base.is_some()).count(), 4);
+    }
+}
+
+#[test]
+fn automatic_start_skips_silent_page_heads_and_resumes_inside_the_second_column() {
+    let mut fixture = TestApp::new();
+    let path = linked_epub_fixture(fixture.directory.path());
+    let app = &mut fixture.app;
+    app.book = reader_core::open(&path).unwrap();
+    app.book.chapters[0] = reader_core::parse_html(
+        "<html><body><p><img src='x.png' alt=''/>　<ruby>東京<rt>とうきょう</rt></ruby>と<em>東京</em>。𠮷野。</p></body></html>",
+        0, "text.xhtml", "",
+    ).unwrap();
+    let atoms = app.book.chapters[0].atoms();
+    let first = atoms[0].locator_at(0).unwrap();
+    let ruby = atoms
+        .iter()
+        .find(|a| a.ruby.is_some())
+        .unwrap()
+        .locator_at(0)
+        .unwrap();
+    let repeat = atoms
+        .iter()
+        .find(|a| a.text == "東京" && a.ruby.is_none())
+        .unwrap()
+        .locator_at(0)
+        .unwrap();
+    app.chromium_starts = Arc::from([Some(first), Some(repeat)]);
+    let hit = app.speech_start_hit().unwrap();
+    assert_eq!(hit.locator, ruby);
+    let plan = chapter_narration(&app.book.chapters[0], &Default::default(), Some(&hit));
+    assert_eq!(plan.units[plan.start_index].text, "とうきょう");
+    app.spread_pages = 2;
+    app.resume_locator = Some(repeat);
+    let hit = app.speech_start_hit().unwrap();
+    assert_eq!(hit.locator, repeat);
+    let plan = chapter_narration(&app.book.chapters[0], &Default::default(), Some(&hit));
+    assert_eq!(plan.units[plan.start_index].text, "東京");
+    app.point_tool = true;
+    app.stop_speech();
+    assert!(!app.point_tool);
+}
+
+#[test]
 fn reader_metadata_restore_does_not_parse_chapter_zero_or_register_before_body() {
     let mut fixture = TestApp::new();
     let path = linked_epub_fixture(fixture.directory.path());
@@ -698,6 +932,7 @@ fn reader_metadata_restore_does_not_parse_chapter_zero_or_register_before_body()
         .save_position(&ReadingPosition {
             book_id: id.clone(),
             locator: expected,
+            epub_source: None,
             progress: 0.5,
             updated_at: 1,
         })
@@ -961,6 +1196,7 @@ fn calibre_uuid_rename_keeps_local_identity_position_and_reopen_target() {
         .save_position(&ReadingPosition {
             book_id: local_id.into(),
             locator,
+            epub_source: None,
             progress: 0.4,
             updated_at: 1,
         })
@@ -2321,7 +2557,8 @@ fn async_links_open_notes_auxiliary_documents_and_spine_targets_without_source_w
     fixture.app.book = reader_core::open(&path).unwrap();
     fixture.app.open_generation = 27;
     fixture.app.chapter = 0;
-    fixture.render_reader(vec2(640., 640.));
+    fixture.app.chromium_starts = Arc::from([fixture.app.book.chapters[0].start_locator()]);
+    fixture.app.layout_key = "confirmed".into();
     let origin = fixture.app.current_book_locator().unwrap();
     let note = link_hit(&fixture.app.book.chapters[0], "注を見る");
     let auxiliary = link_hit(&fixture.app.book.chapters[0], "補足を見る");
@@ -3445,6 +3682,45 @@ fn repeated_seeks_before_a_target_is_painted_do_not_record_provisional_locations
     );
     fixture.frame(vec2(1280., 760.), vec![]);
     assert!(fixture.app.pending_page_index.is_none());
+}
+
+#[test]
+fn decorative_ruby_does_not_silence_the_underlying_sentence() {
+    let chapter = reader_core::parse_html(
+        "<p><ruby>逃げろ！<rt>※</rt></ruby><ruby>空<rt>そら</rt></ruby></p>",
+        0,
+        "ruby.xhtml",
+        "",
+    )
+    .unwrap();
+    assert_eq!(
+        narration_texts(&chapter, &Default::default())
+            .concat()
+            .trim(),
+        "逃げろ！そら"
+    );
+}
+
+#[test]
+fn dictionary_spaces_between_two_ruby_groups_survive_narration_planning() {
+    let chapter = reader_core::parse_html(
+        "<p><ruby>東<rt>ひがし</rt></ruby> <ruby>京<rt>けい</rt></ruby>駅</p>",
+        0,
+        "spaces.xhtml",
+        "",
+    )
+    .unwrap();
+    let rules = [("東 京".into(), "とうきょう".into())]
+        .into_iter()
+        .collect();
+    let plan = chapter_narration(&chapter, &rules, None);
+    assert_eq!(
+        plan.units
+            .iter()
+            .map(|u| u.text.as_str())
+            .collect::<String>(),
+        "東 京駅"
+    );
 }
 
 #[test]

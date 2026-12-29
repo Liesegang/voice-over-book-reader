@@ -22,7 +22,7 @@ function countChapters(items, activeLimit=3) {
         frame.onload=()=>{
             try {
                 const bridge=globalThis.__vobrInstallNavigator(frame.contentWindow);
-                bridge.dispatch({type:'configure',revision:1,chapter:item.chapter,nodes:[],options:{...item.options,pagination_only:true}});
+                bridge.dispatch({type:'configure',revision:1,chapter:item.chapter,nodes:item.nodes,options:{...item.options,pagination_only:true}});
                 const started=performance.now();
                 const poll=()=>{
                     if(removed)return;

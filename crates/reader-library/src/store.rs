@@ -41,6 +41,8 @@ pub struct BookEntry {
 pub struct ReadingPosition {
     pub book_id: String,
     pub locator: Locator,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub epub_source: Option<String>,
     pub progress: f32,
     pub updated_at: u64,
 }
@@ -50,6 +52,8 @@ pub struct Bookmark {
     pub id: String,
     pub book_id: String,
     pub locator: Locator,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub epub_source: Option<String>,
     pub label: String,
     pub created_at: u64,
 }
@@ -60,6 +64,7 @@ impl Bookmark {
             id: uuid::Uuid::new_v4().to_string(),
             book_id: book_id.into(),
             locator,
+            epub_source: None,
             label: label.into(),
             created_at: unix_millis(),
         }

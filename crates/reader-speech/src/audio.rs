@@ -289,6 +289,21 @@ struct OutputState {
     error: Option<String>,
 }
 impl OutputState {
+    fn replace(&mut self, samples: Vec<f32>, channels: usize, generation: u64, paused: bool) {
+        self.samples = Arc::new(samples);
+        self.source_channels = channels;
+        self.generation = generation;
+        self.queued = 0;
+        self.paused = paused;
+        self.held = 0;
+        self.anchors.clear();
+    }
+    fn pause(&mut self, rate: u32) {
+        self.held = self.audible(rate);
+        self.paused = true;
+        self.queued = self.held as usize;
+        self.anchors.clear();
+    }
     fn frames(&self) -> usize {
         self.samples.len() / self.source_channels
     }
@@ -403,18 +418,17 @@ impl Player {
             sample_rate,
         })
     }
-    pub fn play(&self, samples: Vec<f32>, generation: u64) {
-        self.play_interleaved(samples, 1, generation);
+    pub fn play(&self, samples: Vec<f32>, generation: u64, paused: bool) {
+        self.shared
+            .lock()
+            .unwrap()
+            .replace(samples, 1, generation, paused);
     }
     pub fn play_interleaved(&self, samples: Vec<f32>, channels: usize, generation: u64) {
-        let mut s = self.shared.lock().unwrap();
-        s.samples = Arc::new(samples);
-        s.source_channels = channels;
-        s.generation = generation;
-        s.queued = 0;
-        s.paused = false;
-        s.held = 0;
-        s.anchors.clear();
+        self.shared
+            .lock()
+            .unwrap()
+            .replace(samples, channels, generation, false);
     }
     pub fn append(&self, samples: &[f32]) {
         let mut state = self.shared.lock().unwrap();
@@ -442,11 +456,7 @@ impl Player {
         s.anchors.clear();
     }
     pub fn pause(&self) {
-        let mut s = self.shared.lock().unwrap();
-        s.held = s.audible(self.sample_rate);
-        s.paused = true;
-        s.queued = s.held as usize;
-        s.anchors.clear();
+        self.shared.lock().unwrap().pause(self.sample_rate);
     }
     pub fn resume(&self) {
         let mut s = self.shared.lock().unwrap();
@@ -562,6 +572,44 @@ mod tests {
                     .all(|frame| (frame[0] + frame[1]).abs() < 0.0001)
             );
         }
+    }
+    #[test]
+    fn speed_change_freezes_the_clock_and_never_unpauses_the_callback() {
+        let epoch = Arc::new(AtomicU64::new(4));
+        let mut state = OutputState {
+            epoch: epoch.clone(),
+            generation: 4,
+            samples: Arc::new(signal()),
+            source_channels: 1,
+            queued: 200,
+            paused: false,
+            held: 0,
+            anchors: VecDeque::from([Anchor {
+                at: Instant::now() - Duration::from_secs(1),
+                frame: 0,
+                end: 120,
+            }]),
+            error: None,
+        };
+        state.pause(24_000);
+        assert_eq!(state.audible(24_000), 120);
+        let mut out = [1.0f32; 32];
+        assert!(!state.fill(&mut out, 1));
+        assert_eq!(state.queued, 120);
+        for speed in [3., 1., 3.] {
+            let (audio, map) = stretch(&signal()[120..], 24_000, speed).unwrap();
+            state.replace(audio, 1, 4, true);
+            assert!(!state.fill(&mut out, 1));
+            assert_eq!(out, [0.; 32]);
+            assert_eq!(map.source_at(state.audible(24_000)), 0);
+            assert_eq!(state.queued, 0);
+        }
+        state.paused = false;
+        assert!(state.fill(&mut out, 1));
+        assert_eq!(state.queued, 32);
+        epoch.store(5, Ordering::Release);
+        assert!(!state.fill(&mut out, 1));
+        assert_eq!(out, [0.; 32]);
     }
     #[test]
     fn output_callback_revokes_queued_audio_before_next_worker_command() {

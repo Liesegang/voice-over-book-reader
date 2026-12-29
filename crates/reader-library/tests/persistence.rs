@@ -20,6 +20,7 @@ fn settings_position_bookmarks_annotations_survive_reopen() -> anyhow::Result<()
         store.save_position(&ReadingPosition {
             book_id: "book-one".into(),
             locator,
+            epub_source: None,
             progress: 0.7,
             updated_at: unix_millis(),
         })?;

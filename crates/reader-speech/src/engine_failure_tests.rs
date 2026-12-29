@@ -49,7 +49,9 @@ fn japanese_frontend_private_corpus() {
             .map(|unit| unit.text.as_str())
             .collect::<String>();
         count += 1;
-        if let Err(error) = frontend.prepare(&text) {
+        if let Err(error) = frontend.prepare(&text)
+            && !error.is::<crate::aivis_japanese::NonSpeech>()
+        {
             failures.push(serde_json::json!({"chunk":index,"characters":text.chars().count(),"error":format!("{error:#}")}));
         }
     }
@@ -86,6 +88,9 @@ impl crate::TtsProvider for FailureProvider {
             .collect::<String>();
         self.calls.lock().unwrap().push(text.clone());
         ensure!(!text.contains("ERROR"), "Long vowel has no preceding vowel");
+        if text.trim() == "※" {
+            return Err(crate::aivis_japanese::NonSpeech.into());
+        }
         Ok(SynthesizedAudio {
             samples: vec![0.1; 240],
             sample_rate: 24_000,
@@ -111,6 +116,86 @@ fn job(directory: &std::path::Path, units: Vec<SpeechUnit>, playback: bool) -> J
             cache_dir: directory.into(),
             ..SpeechConfig::default()
         },
+    }
+}
+
+#[test]
+fn unvoiced_separators_do_not_consume_the_audio_prefetch_budget() {
+    let directory = tempfile::tempdir().unwrap();
+    let (jobs, input) = mpsc::channel();
+    let (output, results) = mpsc::channel();
+    jobs.send(job(
+        directory.path(),
+        vec![SpeechUnit {
+            id: 42,
+            text: "※\n※\n※\n本文です。".into(),
+        }],
+        false,
+    ))
+    .unwrap();
+    drop(jobs);
+    let calls = Arc::new(Mutex::new(vec![]));
+    synthesize_jobs_with_factory(
+        input,
+        output,
+        Arc::new(AtomicU64::new(1)),
+        Arc::new(AtomicU64::new(1)),
+        |_| {
+            Ok(Box::new(FailureProvider {
+                calls: calls.clone(),
+            }))
+        },
+    );
+    assert_eq!(calls.lock().unwrap().last().unwrap(), "本文です。");
+    assert!(
+        results
+            .try_iter()
+            .any(|m| matches!(m, Produced::Progress(_, message) if message.contains("完了")))
+    );
+}
+
+#[test]
+fn isolated_separator_keeps_the_following_sentence_and_its_real_source_offset() {
+    for (offset, expected) in [(0, vec![0, 9]), (4, vec![9]), (8, vec![9])] {
+        let directory = tempfile::tempdir().unwrap();
+        let (jobs, input) = mpsc::channel();
+        let (output, results) = mpsc::channel();
+        let mut request = job(
+            directory.path(),
+            vec![SpeechUnit {
+                id: 61,
+                text: "前\n※\n\n後。".into(),
+            }],
+            true,
+        );
+        request.target = Some((61, offset));
+        jobs.send(request).unwrap();
+        drop(jobs);
+        synthesize_jobs_with_factory(
+            input,
+            output,
+            Arc::new(AtomicU64::new(1)),
+            Arc::new(AtomicU64::new(1)),
+            |_| {
+                Ok(Box::new(FailureProvider {
+                    calls: Default::default(),
+                }))
+            },
+        );
+        let starts = results
+            .try_iter()
+            .filter_map(|msg| match msg {
+                Produced::Ready(_, audio) => {
+                    let audio = audio.load().unwrap();
+                    let range = &audio.boundaries[0].ranges[0];
+                    assert_eq!(range.id, 61);
+                    Some(range.start)
+                }
+                Produced::Error(_, e) => panic!("{e}"),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(starts, expected);
     }
 }
 

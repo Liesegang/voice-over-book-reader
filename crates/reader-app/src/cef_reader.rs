@@ -33,15 +33,41 @@ pub(super) struct CefReader {
     counter_url: String,
     font_css: String,
     counted: Vec<Option<Vec<Option<Locator>>>>,
-    compatibility_stamp: Option<CompatibilityLayoutStamp>,
     count_epoch: Arc<std::sync::atomic::AtomicU64>,
     cache_path: Option<PathBuf>,
     render_failed: bool,
-    highlight: Option<(Locator, Locator)>,
     turn_pending: bool,
-    hit_action: Option<Pos2>,
-    context_pending: bool,
+    follow_generation: u64,
+    next_hit_id: u64,
+    pending_hit: Option<PendingHit>,
+    context_target: Option<(PendingHit, Option<Hit>)>,
     suppress_click_until: Instant,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HitAction {
+    Context,
+    Dictionary,
+    Speak,
+}
+
+#[derive(Clone, Copy)]
+struct PendingHit {
+    id: u64,
+    action: HitAction,
+    position: Pos2,
+    revision: Revision,
+    chapter: usize,
+    page: usize,
+}
+
+impl PendingHit {
+    fn matches(self, id: u64, revision: Revision, chapter: u32, page: u32) -> bool {
+        self.id == id
+            && self.revision == revision
+            && self.chapter == chapter as usize
+            && self.page == page as usize
+    }
 }
 struct Counter {
     surface: GpuBookSurface<'static>,
@@ -99,9 +125,23 @@ fn discover_count_items(
     }
     emit(CountPlanMessage::Finished)
 }
+fn document_bindings(source: &[reader_core::SourceNode]) -> Vec<reader_renderer_cef::NodeBinding> {
+    source
+        .iter()
+        .map(|run| reader_renderer_cef::NodeBinding {
+            node: run.id,
+            path: run.path.clone(),
+            tag: run.tag.clone(),
+            ruby_base: run.ruby_base,
+            text: run.text.clone(),
+        })
+        .collect()
+}
+
 #[derive(serde::Serialize)]
 struct CountItem {
     chapter: usize,
+    nodes: Vec<reader_renderer_cef::NodeBinding>,
     url: String,
     width: f32,
     height: f32,
@@ -124,10 +164,12 @@ struct Pane {
     writing_mode: Option<reader_core::WritingMode>,
     page: usize,
     requested_page: usize,
-    starts: Vec<Option<Locator>>,
-    starts_version: Arc<()>,
+    starts: Arc<[Option<Locator>]>,
+    source: Arc<[reader_core::SourceNode]>,
+    source_bound: bool,
     starts_dirty: bool,
     waiting_paint: Option<u64>,
+    frame_pending: DeferredFrame,
     page_flight: PageFlight,
     location_flight: LocationFlight,
     location_page_step: u32,
@@ -144,94 +186,6 @@ struct Pane {
     cursor: egui::CursorIcon,
     auxiliary_location: Option<Locator>,
     last_rect: Option<Rect>,
-}
-
-struct CompatibilityLayoutStamp {
-    chapter: usize,
-    revision: Revision,
-    starts_version: Arc<()>,
-}
-impl CompatibilityLayoutStamp {
-    fn matches(&self, other: &Self) -> bool {
-        self.chapter == other.chapter
-            && self.revision == other.revision
-            && Arc::ptr_eq(&self.starts_version, &other.starts_version)
-    }
-}
-
-fn refresh_compatibility_layout(
-    cached: &mut Option<CompatibilityLayoutStamp>,
-    current: CompatibilityLayoutStamp,
-    invalidated: bool,
-    refresh: impl FnOnce(),
-) {
-    if !invalidated && cached.as_ref().is_some_and(|old| old.matches(&current)) {
-        return;
-    }
-    refresh();
-    *cached = Some(current);
-}
-
-struct IndexedSource<'a> {
-    atom: &'a reader_core::Atom,
-    atom_index: usize,
-    preceding: usize,
-    span: reader_core::SourceSpan,
-}
-
-fn compatibility_layout(
-    chapter: &reader_core::Chapter,
-    starts: &[Option<Locator>],
-    position: Pos2,
-    font_size: f32,
-) -> BookLayout {
-    let _measurement = crate::latency::span("chromium_compatibility_layout", chapter.id as u64);
-    let mut by_node: std::collections::HashMap<u32, Vec<IndexedSource<'_>>> =
-        std::collections::HashMap::new();
-    for (atom_index, atom) in chapter.atoms().into_iter().enumerate() {
-        let mut preceding = 0;
-        for &span in &atom.sources {
-            by_node.entry(span.node).or_default().push(IndexedSource {
-                atom,
-                atom_index,
-                preceding,
-                span,
-            });
-            preceding += span.len();
-        }
-    }
-    BookLayout {
-        pages: starts
-            .iter()
-            .map(|&start| {
-                let mut page = layout::Page {
-                    anchor: start,
-                    ..Default::default()
-                };
-                let hit = start.and_then(|locator| {
-                    let source = by_node.get(&locator.node)?.iter().find(|source| {
-                        source.span.chapter == locator.chapter
-                            && locator.offset >= source.span.start
-                            && locator.offset < source.span.end
-                    })?;
-                    let offset = source.preceding + (locator.offset - source.span.start) as usize;
-                    let text = source.atom.text.get(offset..)?.chars().next()?;
-                    Some(Hit {
-                        rect: Rect::from_min_size(position, vec2(1., font_size)),
-                        locator,
-                        end: source.atom.locator_at(offset + text.len_utf8())?,
-                        unit_id: layout::unit_id(chapter.id, source.atom_index),
-                        offset,
-                        text: text.to_string(),
-                    })
-                });
-                if let Some(hit) = hit {
-                    page.hits.push(hit);
-                }
-                page
-            })
-            .collect(),
-    }
 }
 
 fn next_document_revision(current: Revision, settings_revision: u64) -> Revision {
@@ -316,6 +270,18 @@ pub(super) fn navigator_event_is_current(
         )
 }
 
+// Never expose intermediate page zero during reflow. A same-page Locate can
+// paint before its reply; publish that texture when the reply finally arrives.
+#[derive(Default)]
+struct DeferredFrame(bool);
+
+impl DeferredFrame {
+    fn publish(&mut self, changed: bool, presentable: bool) -> bool {
+        self.0 |= changed;
+        presentable && std::mem::take(&mut self.0)
+    }
+}
+
 #[derive(Default)]
 struct PageFlight {
     target: Option<(Revision, usize)>,
@@ -339,6 +305,7 @@ struct LocationFlight {
     current: Option<LocationRequest>,
     pending_follow: Option<Locator>,
     completed: Option<Locator>,
+    unresolved_restore: Option<Locator>,
 }
 
 impl LocationFlight {
@@ -377,6 +344,7 @@ impl LocationFlight {
             .filter(|r| r.id == id && r.location == location)?;
         self.current = None;
         self.completed = Some(location);
+        self.unresolved_restore = None;
         Some(request)
     }
 
@@ -384,6 +352,7 @@ impl LocationFlight {
         self.current = None;
         self.pending_follow = None;
         self.completed = None;
+        self.unresolved_restore = None;
         // Preserve the sequence: an old response must never match a new seek.
     }
 
@@ -391,7 +360,26 @@ impl LocationFlight {
         self.current
             .filter(|request| !request.follow)
             .map(|request| request.location)
+            .or(self.unresolved_restore.filter(|_| same_page))
             .or(self.completed.filter(|_| same_page))
+    }
+
+    fn stopped_target(&self) -> Option<Locator> {
+        self.pending_follow.or_else(|| {
+            self.current
+                .filter(|request| request.follow)
+                .map(|r| r.location)
+        })
+    }
+
+    fn saveable(&self, awaiting: bool, painting: bool) -> Option<Locator> {
+        if self.unresolved_restore.is_some()
+            || painting
+            || (awaiting && !self.current.is_some_and(|r| r.follow))
+        {
+            return None;
+        }
+        self.completed
     }
 
     fn cancel_follow(&mut self) -> bool {
@@ -530,9 +518,14 @@ impl Pane {
             self.surface.command(&BookCommand::Configure {
                 revision: self.revision,
                 chapter: self.chapter as u32,
-                nodes: Vec::new(),
+                nodes: if self.source_bound {
+                    Vec::new()
+                } else {
+                    document_bindings(&self.source)
+                },
                 options: Box::new(self.options.clone()),
             })?;
+            self.source_bound = true;
         }
         Ok(())
     }
@@ -579,9 +572,12 @@ impl Pane {
         self.send_location(request)
     }
 
-    fn follow_location(&mut self, location: Locator) -> Result<()> {
-        self.location_flight.queue_follow(location);
-        if let Some(request) = self.location_flight.next_follow() {
+    fn dispatch_follow(&mut self) -> Result<()> {
+        if self.displayed
+            && self.ready
+            && self.navigation_idle()
+            && let Some(request) = self.location_flight.next_follow()
+        {
             self.send_location(request)?;
         }
         Ok(())
@@ -595,7 +591,14 @@ impl Pane {
             revision: self.revision,
             location: to_source(request.location),
             request_id: request.id,
-            fallback_page: self.requested_page.min(self.starts.len().saturating_sub(1)) as u32,
+            fallback_page: confirmed_page(
+                if request.follow {
+                    self.page
+                } else {
+                    self.requested_page
+                },
+                self.starts.len(),
+            ) as u32,
             page_step: self.location_page_step,
         })?;
         Ok(())
@@ -687,11 +690,9 @@ impl CefReader {
             counter_cursor: 0,
             counter_policy,
             counted: Vec::new(),
-            compatibility_stamp: None,
             count_epoch: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             cache_path: None,
             render_failed: false,
-            highlight: None,
             count_plan: None,
             count_plan_started: false,
             count_plan_finished: true,
@@ -699,17 +700,40 @@ impl CefReader {
             counter_url: String::new(),
             font_css: String::new(),
             turn_pending: false,
-            hit_action: None,
-            context_pending: false,
+            follow_generation: 0,
+            next_hit_id: 0,
+            pending_hit: None,
+            context_target: None,
             suppress_click_until: Instant::now(),
         }
     }
+    pub(super) fn cancel_speech_hit(&mut self) {
+        self.pending_hit
+            .take_if(|hit| hit.action == HitAction::Speak);
+    }
+    pub(super) fn follow_pending(&self, chapter: usize) -> bool {
+        self.panes[0]
+            .as_ref()
+            .filter(|pane| pane.chapter == chapter)
+            .is_some_and(|pane| pane.location_flight.stopped_target().is_some())
+    }
     pub(super) fn confirmed_location(&self, chapter: usize, page: usize) -> Option<Locator> {
         let pane = self.panes[0].as_ref()?;
-        if !pane.ready || pane.chapter != chapter || pane.page != page {
+        if !pane.ready
+            || pane.chapter != chapter
+            || pane.page != page
+            || !pane.displayed
+            || pane.location_flight.unresolved_restore.is_some()
+        {
             return None;
         }
-        pane.location_flight.completed
+        pane.location_flight
+            .saveable(pane.awaiting_location, pane.waiting_paint.is_some())
+            .or_else(|| {
+                pane.navigation_idle()
+                    .then(|| pane.starts.get(page).copied().flatten())
+                    .flatten()
+            })
     }
     pub(super) fn turn_ready(&self) -> bool {
         !self.turn_pending && self.panes_ready()
@@ -810,13 +834,11 @@ impl CefReader {
         self.count_plan_started = false;
         self.count_plan_finished = true;
         self.count_pending.clear();
-        self.compatibility_stamp = None;
         if let Some(origin) = self.origin.take() {
             let _ = origin.unregister_global();
         }
         self.layout_key.clear();
         self.render_failed = false;
-        self.highlight = None;
         self.book_key.clear();
         self.turn_pending = false;
         self.expected_panes = 1;
@@ -829,8 +851,8 @@ impl CefReader {
         self.release_pane(pane);
     }
     pub(super) fn clear_selection(&mut self) {
-        self.hit_action = None;
-        self.context_pending = false;
+        self.pending_hit = None;
+        self.context_target = None;
         self.suppress_click_until = Instant::now() + Duration::from_millis(150);
         for pane in self
             .panes
@@ -948,10 +970,12 @@ impl CefReader {
             writing_mode: None,
             page: 0,
             requested_page: 0,
-            starts: Vec::new(),
-            starts_version: Arc::new(()),
+            starts: Arc::default(),
+            source: chapter.source_nodes.clone(),
+            source_bound: false,
             starts_dirty: true,
             waiting_paint: None,
+            frame_pending: DeferredFrame::default(),
             page_flight: PageFlight::default(),
             location_flight: LocationFlight::default(),
             location_page_step: 1,
@@ -1009,10 +1033,12 @@ impl CefReader {
                 pane.writing_mode = None;
                 pane.loaded = false;
                 pane.displayed = false;
+                pane.frame_pending = DeferredFrame::default();
                 pane.page = 0;
                 pane.requested_page = 0;
-                pane.starts.clear();
-                pane.starts_version = Arc::new(());
+                pane.starts = Arc::default();
+                pane.source = app.book.chapters[chapter].source_nodes.clone();
+                pane.source_bound = false;
                 pane.starts_dirty = true;
                 pane.annotations.clear();
                 pane.highlight = None;
@@ -1115,7 +1141,7 @@ impl CefReader {
             Self::poll_pane(&self.render, &mut pane, &mut Vec::new(), false)?;
             if pane.ready {
                 if pane.starts_dirty || self.counted[next].is_none() {
-                    self.counted[next] = Some(pane.starts.clone());
+                    self.counted[next] = Some(pane.starts.to_vec());
                     pane.starts_dirty = false;
                 }
                 pane.request_page()?;
@@ -1145,6 +1171,7 @@ impl CefReader {
                 {
                     crate::latency::event("cef_document_loaded", pane.chapter as u64);
                     pane.surface.install_navigator()?;
+                    pane.source_bound = false;
                     pane.loaded = true;
                     pane.configure_document()?;
                 }
@@ -1160,11 +1187,11 @@ impl CefReader {
                         } => {
                             pane.annotations.clear();
                             pane.highlight = None;
+                            anyhow::ensure!(
+                                !page_starts.is_empty(),
+                                "Missing Chromium page starts"
+                            );
                             pane.starts = page_starts.iter().map(|p| p.map(from_source)).collect();
-                            if pane.starts.is_empty() {
-                                pane.starts.push(None);
-                            }
-                            pane.starts_version = Arc::new(());
                             pane.starts_dirty = true;
                             pane.ready = true;
                             pane.writing_mode = Some(if writing_mode.starts_with("vertical") {
@@ -1210,29 +1237,36 @@ impl CefReader {
                             start,
                             ..
                         } => {
-                            if !pane.ready
-                                || pane
-                                    .location_flight
-                                    .complete(*request_id, from_source(*location))
-                                    .is_none()
-                            {
+                            if !pane.ready {
                                 continue;
                             }
-                            pane.page = (*page as usize).min(pane.starts.len().saturating_sub(1));
+                            let Some(request) = pane
+                                .location_flight
+                                .complete(*request_id, from_source(*location))
+                            else {
+                                continue;
+                            };
+                            let old_page = pane.page;
+                            pane.page = confirmed_page(*page as usize, pane.starts.len());
                             tracing::info!(target: "vobr_perf", phase="cef_location_confirmed",
                                 chapter=pane.chapter, revision=pane.revision.0, page=pane.page,
                                 node=location.node, offset=location.offset, found=*found);
                             if !*found {
+                                // A fallback page is viewable, but cannot replace a
+                                // legacy position on disk without a successful seek.
                                 pane.location_flight.completed = start.map(from_source);
+                                if !request.follow {
+                                    pane.location_flight.unresolved_restore =
+                                        Some(request.location);
+                                }
                                 crate::latency::event("cef_location_fallback", *request_id);
                             }
-                            if let Some(next) = pane.location_flight.next_follow() {
-                                pane.send_location(next)?;
-                            } else {
-                                pane.requested_page = pane.page;
-                                pane.awaiting_location = false;
-                                // Source navigation keeps the same post-ack GPU
-                                // paint requirement as numeric Page navigation.
+                            pane.requested_page = pane.page;
+                            pane.awaiting_location = false;
+                            // CSS highlights paint themselves. On macOS, forcing
+                            // a CEF repaint also signals a resize; doing that for
+                            // every word repeatedly invalidates the whole view.
+                            if !request.follow || !pane.displayed || old_page != pane.page {
                                 pane.waiting_paint = Some(pane.surface.request_repaint()?);
                             }
                         }
@@ -1288,7 +1322,17 @@ impl CefReader {
                 _ => {}
             }
         }
-        if (changed || (visible && pane.texture.is_none()))
+        if changed
+            && pane
+                .page_flight
+                .finish_paint(pane.surface.frame_sequence(), pane.waiting_paint)
+        {
+            pane.waiting_paint = None;
+        }
+        let presentable = pane.ready && pane.navigation_idle() && pane.page == pane.requested_page;
+        if pane
+            .frame_pending
+            .publish(changed || (visible && pane.texture.is_none()), presentable)
             && let Some(frame) = pane.surface.frame()
         {
             pane.visible_rect = frame.visible_rect;
@@ -1317,19 +1361,12 @@ impl CefReader {
                 ));
             }
         }
-        if changed
-            && pane
-                .page_flight
-                .finish_paint(pane.surface.frame_sequence(), pane.waiting_paint)
-        {
-            pane.waiting_paint = None;
-        }
         Ok(())
     }
     fn configure(&mut self, app: &ReaderApp, extent: egui::Vec2, scale: f32, p: Palette) {
         self.display_scale = scale;
         let key = format!(
-            "chromium-layout-7:{}:{}:{:?}:{}:{}:{}:{:?}",
+            "chromium-layout-9:{}:{}:{:?}:{}:{}:{}:{:?}",
             reader_core::default_reader_css_revision(),
             self.book_key,
             extent,
@@ -1367,7 +1404,6 @@ impl CefReader {
         self.count_plan_started = false;
         self.count_plan_finished = false;
         self.count_pending.clear();
-        self.compatibility_stamp = None;
         self.counted = vec![None; app.book.chapters.len()];
         use std::hash::{Hash, Hasher};
         let mut hash = std::collections::hash_map::DefaultHasher::new();
@@ -1433,13 +1469,19 @@ impl CefReader {
                     let mut layout_options = options(source, &settings, p, &font_css);
                     layout_options.adapt_monochrome_images = false;
                     layout_options.measurement_marker = false;
+                    let known_starts = crate::pagination::known_chromium_page_starts(source);
                     let item = CountItem {
                         chapter,
+                        nodes: if known_starts.is_some() {
+                            Vec::new()
+                        } else {
+                            document_bindings(&source.source_nodes)
+                        },
                         url: origin.url(&source.href)?,
                         width: size.x,
                         height: size.y,
                         options: layout_options,
-                        known_starts: crate::pagination::known_chromium_page_starts(source),
+                        known_starts,
                     };
                     metadata.chapters[chapter] = stub;
                     Ok(item)
@@ -1467,6 +1509,11 @@ impl CefReader {
         // Bound UI work per frame even when discovery finishes a long image
         // book faster than the native shell can repaint its progress.
         for _ in 0..8 {
+            if self.count_pending.len()
+                >= self.counter_policy.capacity * self.counter_policy.surfaces
+            {
+                break;
+            }
             let message = match self.count_plan.as_ref().map(Receiver::try_recv) {
                 Some(Ok(message)) => message.map_err(anyhow::Error::msg)?,
                 Some(Err(mpsc::TryRecvError::Disconnected)) => {
@@ -1721,10 +1768,25 @@ fn to_source(value: Locator) -> SourceLocator {
 }
 
 impl ReaderApp {
-    pub(super) fn chromium_reader(&mut self, ui: &mut Ui, p: Palette) {
+    pub(crate) fn chromium_settings_preview(
+        &mut self,
+        ui: &mut Ui,
+        rect: Rect,
+        p: Palette,
+    ) -> bool {
+        if self.book.epub.is_none() {
+            return false;
+        }
+        if self.cef_reader.is_some() {
+            self.chromium_reader(ui, p, Some(rect));
+        }
+        true
+    }
+    pub(super) fn chromium_reader(&mut self, ui: &mut Ui, p: Palette, preview: Option<Rect>) {
         let mut reader = self.cef_reader.take().unwrap();
+        let turning = reader.turn_pending;
         reader.poll_retiring();
-        match self.chromium_reader_inner(&mut reader, ui, p) {
+        match self.chromium_reader_inner(&mut reader, ui, p, preview) {
             Err(error) => {
                 reader.render_failed = true;
                 self.notify_reader_error(format!("本文を表示できません: {error:#}"));
@@ -1732,27 +1794,74 @@ impl ReaderApp {
             Ok(()) if reader.turn_ready() => reader.render_failed = false,
             Ok(()) => {}
         }
+        let turned = turning && reader.turn_ready();
         self.cef_reader = Some(reader);
+        if turned {
+            self.persist_position();
+        }
     }
     fn chromium_reader_inner(
         &mut self,
         reader: &mut CefReader,
         ui: &mut Ui,
         p: Palette,
+        preview: Option<Rect>,
     ) -> Result<()> {
-        let rect = ui.available_rect_before_wrap();
-        let interaction = Rect::from_min_max(
-            rect.min,
-            pos2(rect.right(), rect.bottom() - READING_FOOTER_HEIGHT),
-        );
-        let response = ui.interact(
-            interaction,
-            Id::unique("book-page"),
-            Sense::click_and_drag(),
-        );
-        if response.secondary_clicked() {
-            reader.context_pending = true;
+        // The settings preview scales the actual, full-sized book surface.
+        // Never send controls' pointer events to the page behind the preview.
+        let rect = if preview.is_some() {
+            Rect::from_min_size(Pos2::ZERO, self.reading_extent.max(vec2(400., 300.)))
+        } else {
+            ui.available_rect_before_wrap()
+        };
+        let response = if preview.is_some() {
+            ui.interact(Rect::NOTHING, Id::unique("book-preview"), Sense::hover())
+        } else {
+            ui.interact(
+                Rect::from_min_max(
+                    rect.min,
+                    pos2(rect.right(), rect.bottom() - READING_FOOTER_HEIGHT),
+                ),
+                Id::unique("book-page"),
+                Sense::click_and_drag(),
+            )
+        };
+        let action = if response.secondary_clicked() {
             self.selected = None;
+            Some(HitAction::Context)
+        } else if self.point_tool && response.clicked() {
+            Some(HitAction::Speak)
+        } else if response.double_clicked() {
+            Some(HitAction::Dictionary)
+        } else {
+            None
+        };
+        // Capture the page the user actually saw, before polling can replace
+        // the pane or acknowledge an already submitted turn in this frame.
+        let pressed = action.and_then(|action| {
+            let position = response.interact_pointer_pos()?;
+            let pane = reader.panes.iter().flatten().find(|pane| {
+                pane.ready
+                    && pane.displayed
+                    && pane.waiting_paint.is_none()
+                    && !pane.page_flight.force_page_sync
+                    && pane.requested_page == pane.page
+                    && pane
+                        .last_rect
+                        .is_some_and(|bounds| bounds.contains(position))
+            })?;
+            Some(PendingHit {
+                id: reader.next_hit_id.wrapping_add(1),
+                action,
+                position,
+                revision: pane.revision,
+                chapter: pane.chapter,
+                page: pane.page,
+            })
+        });
+        if action.is_some() || response.clicked() || response.drag_started() {
+            reader.pending_hit = None;
+            reader.context_target = None;
         }
         if response.dragged() {
             reader.suppress_click_until = Instant::now() + Duration::from_millis(150);
@@ -1798,7 +1907,15 @@ impl ReaderApp {
         let restoring = reader.panes[0]
             .as_ref()
             .filter(|pane| pane.chapter == self.chapter)
-            .and_then(|pane| pane.location_flight.reflow_target(pane.page == self.page));
+            .and_then(|pane| {
+                pane.location_flight
+                    .reflow_target(pane.page == self.page)
+                    .or_else(|| {
+                        (pane.ready && pane.page == self.page && pane.navigation_idle())
+                            .then(|| pane.starts.get(self.page).copied().flatten())
+                            .flatten()
+                    })
+            });
         let scale = ui.ctx().pixels_per_point();
         reader.configure(self, rect.size(), scale, p);
         if previous_key != reader.layout_key {
@@ -1816,7 +1933,7 @@ impl ReaderApp {
             self.pagination_index = None;
             self.pagination_pending = true;
             self.pagination_error = None;
-            self.layout = BookLayout::default();
+            self.chromium_starts = Arc::default();
             self.layout_key.clear();
         }
         let plan = crate::reading_surface::chapter_spread(
@@ -1835,8 +1952,8 @@ impl ReaderApp {
             let (target, target_page) = pane_target(plan, slot, self.page);
             if slot > 0
                 && target == self.chapter
-                && !self.layout.pages.is_empty()
-                && target_page >= self.layout.pages.len()
+                && !self.chromium_starts.is_empty()
+                && target_page >= self.chromium_starts.len()
             {
                 reader.expected_panes -= 1;
                 let old = reader.panes[slot].take();
@@ -1888,7 +2005,8 @@ impl ReaderApp {
             } else {
                 1
             };
-            if !(self.settings.tts.auto_follow && self.follow_playback)
+            if (self.chromium_follow_target(slot, pane.chapter).is_none()
+                || reader.follow_generation != self.speech_generation)
                 && pane.location_flight.cancel_follow()
             {
                 pane.awaiting_location = false;
@@ -1925,11 +2043,12 @@ impl ReaderApp {
             pane.set_requested_page(target_page);
             // CEF creates its browser asynchronously. Native page gestures are
             // already captured above; DOM input needs a live, loaded document.
-            if pane.ready && !pane.surface.is_closed() {
+            if preview.is_none() && pane.ready && !pane.surface.is_closed() {
                 Self::poll_chromium_input(
                     ui,
                     pane.paint_rect(geometry, rect, physical_slot)?,
                     pane,
+                    self.point_tool,
                 )?;
             }
             let mut pane_events = Vec::new();
@@ -1958,7 +2077,7 @@ impl ReaderApp {
                 reader.release_pane(old);
                 continue;
             }
-            if ui.rect_contains_pointer(target_rect) {
+            if preview.is_none() && ui.rect_contains_pointer(target_rect) {
                 ui.ctx().set_cursor_icon(pane.cursor);
             }
             for mut event in pane_events {
@@ -1987,39 +2106,23 @@ impl ReaderApp {
                     self.book.chapters[target].writing_mode = writing_mode;
                 }
                 if pane.starts_dirty || reader.counted[target].is_none() {
-                    reader.counted[target] = Some(pane.starts.clone());
+                    reader.counted[target] = Some(pane.starts.to_vec());
                     pane.starts_dirty = false;
                 }
                 if slot == 0 {
-                    let invalidated = self.layout_key != reader.layout_key
-                        || self.layout.pages.len() != pane.starts.len();
-                    refresh_compatibility_layout(
-                        &mut reader.compatibility_stamp,
-                        CompatibilityLayoutStamp {
-                            chapter: target,
-                            revision: pane.revision,
-                            starts_version: pane.starts_version.clone(),
-                        },
-                        invalidated,
-                        || {
-                            self.layout = compatibility_layout(
-                                &self.book.chapters[target],
-                                &pane.starts,
-                                target_rect.min,
-                                self.settings.font_size,
-                            )
-                        },
-                    );
-                    self.layout_key = reader.layout_key.clone();
-                    self.page = self.page.min(self.layout.pages.len().saturating_sub(1));
+                    if !Arc::ptr_eq(&self.chromium_starts, &pane.starts) {
+                        self.chromium_starts = pane.starts.clone();
+                    }
+                    self.layout_key.clone_from(&reader.layout_key);
+                    self.page = self.page.min(pane.starts.len() - 1);
                     let numeric_seek =
                         self.pending_page_index.is_some() || self.pending_page_fraction.is_some();
                     if let Some(page) = self.pending_page_index.take() {
-                        self.page = page.min(self.layout.pages.len() - 1);
+                        self.page = page.min(pane.starts.len() - 1);
                     }
                     if let Some(fraction) = self.pending_page_fraction.take() {
-                        self.page = (fraction * self.layout.pages.len().saturating_sub(1) as f32)
-                            .round() as usize;
+                        self.page = (fraction * pane.starts.len().saturating_sub(1) as f32).round()
+                            as usize;
                     }
                     if numeric_seek {
                         self.pending_restore = None;
@@ -2056,6 +2159,14 @@ impl ReaderApp {
                         });
                         pane.fragment(fragment)?;
                     }
+                    // A Locate changes the DOM page before chromium_event()
+                    // runs. Never send the preceding native page back to CEF.
+                    if events
+                        .iter()
+                        .any(|event| matches!(event, NavigatorEvent::Located { .. }))
+                    {
+                        self.page = pane.page;
+                    }
                     pane.set_requested_page(self.page);
                 }
                 pane.request_page()?;
@@ -2064,9 +2175,12 @@ impl ReaderApp {
                 && (pane.displayed
                     || (pane.ready && !pane.awaiting_location && pane.waiting_paint.is_none()))
             {
-                ui.painter().with_clip_rect(rect).image(
+                let destination = preview.map_or(target_rect, |dst| {
+                    egui::emath::RectTransform::from_to(rect, dst).transform_rect(target_rect)
+                });
+                ui.painter().with_clip_rect(preview.unwrap_or(rect)).image(
                     texture,
-                    target_rect,
+                    destination,
                     pane.texture_uv,
                     Color32::WHITE,
                 );
@@ -2110,40 +2224,52 @@ impl ReaderApp {
         {
             reader.turn_pending = false;
         }
-        if response.double_clicked()
-            && let Some(position) = response.interact_pointer_pos()
-        {
-            reader.suppress_click_until = Instant::now() + Duration::from_millis(500);
-            reader.hit_action = Some(position);
+        self.sync_chromium_speech(reader)?;
+        if preview.is_some() {
+            if !reader.turn_ready() {
+                ui.ctx().request_repaint_after(Duration::from_millis(8));
+            }
+            return Ok(());
+        }
+        if let Some(request) = pressed {
+            let PendingHit {
+                action, position, ..
+            } = request;
+            // Query on release. A DOM contextmenu can arrive on press
+            // (before egui opens the menu), on release, or not at all.
             self.pending_center_tap = None;
             self.pending_page_turn = None;
-            for (slot, pane) in reader
-                .panes
-                .iter_mut()
-                .enumerate()
-                .filter_map(|(slot, pane)| {
-                    pane.as_mut()
-                        .filter(|pane| pane.ready)
-                        .map(|pane| (slot, pane))
-                })
-            {
-                let physical_slot = if slot == 0 {
-                    plan.first_slot
-                } else {
-                    1 - plan.first_slot
-                };
-                let target_rect = pane
-                    .last_rect
-                    .unwrap_or(geometry.pane_rect(rect, physical_slot)?);
-                if !target_rect.contains(position) {
+            if action == HitAction::Dictionary {
+                reader.suppress_click_until = Instant::now() + Duration::from_millis(500);
+            }
+            for pane in reader.panes.iter_mut().flatten() {
+                let Some(bounds) = pane.last_rect.filter(|r| r.contains(position)) else {
                     continue;
+                };
+                if !pane.ready
+                    || !pane.displayed
+                    || pane.requested_page != pane.page
+                    || pane.waiting_paint.is_some()
+                    || pane.page_flight.force_page_sync
+                    || !request.matches(
+                        request.id,
+                        pane.revision,
+                        pane.chapter as u32,
+                        pane.page as u32,
+                    )
+                {
+                    break;
                 }
-                let local = view_point(target_rect, position);
+                reader.next_hit_id = request.id;
+                let local = view_point(bounds, position);
                 pane.surface.command(&BookCommand::HitTest {
                     revision: pane.revision,
+                    request_id: reader.next_hit_id,
                     x: local.x as f64,
                     y: local.y as f64,
                 })?;
+                reader.pending_hit = Some(request);
+                break;
             }
         }
         if response.drag_started()
@@ -2158,42 +2284,98 @@ impl ReaderApp {
                 ui.ctx().send_viewport_cmd(egui::ViewportCommand::StartDrag);
             }
         }
-        response.context_menu(|ui| {
-            if reader.context_pending {
-                ui.disable();
-            }
-            if ui.button("ここから読み始める").clicked() {
-                self.start_speech(self.selected.clone());
+        let visible = |hit: PendingHit| {
+            reader.panes.iter().flatten().any(|pane| {
+                pane.ready
+                    && pane.displayed
+                    && pane.revision == hit.revision
+                    && pane.chapter == hit.chapter
+                    && pane.page == hit.page
+                    && pane.requested_page == hit.page
+            })
+        };
+        if reader
+            .context_target
+            .as_ref()
+            .is_some_and(|(request, _)| !visible(*request))
+        {
+            reader.context_target = None;
+        }
+        let menu = response.context_menu(|ui| {
+            // A delayed DOM selection event must never retarget an open menu.
+            let target = reader
+                .context_target
+                .as_ref()
+                .and_then(|(_, hit)| hit.as_ref());
+            let has_text = target.is_some_and(|h| !h.text.trim().is_empty());
+            let can_bookmark = has_text
+                || reader.context_target.as_ref().is_some_and(|(request, _)| {
+                    request.chapter == self.chapter
+                        && request.page == self.page
+                        && self.page_anchor(self.page).is_some()
+                });
+            if ui
+                .add_enabled(has_text, egui::Button::new("ここから読み始める"))
+                .clicked()
+            {
+                self.start_speech(target.cloned());
                 ui.close();
             }
-            if ui.button("辞書を引く").clicked() {
-                if let Some(hit) = self.selected.clone() {
-                    self.lookup_dictionary(hit.text, response.hover_pos().unwrap_or(rect.center()));
+            if ui
+                .add_enabled(has_text, egui::Button::new("辞書を引く"))
+                .clicked()
+            {
+                if let Some(hit) = target {
+                    self.lookup_dictionary(hit.text.clone(), hit.rect.min);
                 }
                 ui.close();
             }
-            if ui.button("読みを登録").clicked() {
-                if let Some(word) = self.selected.as_ref().map(|hit| hit.text.clone()) {
-                    self.open_pronunciation_editor(ui.ctx(), &word);
+            if ui
+                .add_enabled(has_text, egui::Button::new("読みを登録"))
+                .clicked()
+            {
+                if let Some(hit) = target {
+                    self.open_pronunciation_editor(ui.ctx(), &hit.text);
                 }
                 ui.close();
             }
-            if ui.button("ブックマーク").clicked() {
+            if ui
+                .add_enabled(can_bookmark, egui::Button::new("ブックマーク"))
+                .clicked()
+            {
+                self.selected = target.cloned();
                 self.add_bookmark();
                 ui.close();
             }
-            if ui.button("注釈を書く").clicked() {
+            if ui
+                .add_enabled(has_text, egui::Button::new("注釈を書く"))
+                .clicked()
+            {
+                self.selected = target.cloned();
                 self.note_open = true;
                 self.note_text.clear();
                 ui.close();
             }
-            if ui.button("選択文字をコピー").clicked() {
-                if let Some(hit) = self.selected.as_ref() {
+            if ui
+                .add_enabled(has_text, egui::Button::new("選択文字をコピー"))
+                .clicked()
+            {
+                if let Some(hit) = target {
                     ui.ctx().copy_text(hit.text.clone());
                 }
                 ui.close();
             }
         });
+        if menu.is_none() {
+            reader.context_target = None;
+        }
+        if reader.pending_hit.is_some_and(|hit| {
+            (hit.action == HitAction::Context && menu.is_none())
+                || (hit.action == HitAction::Speak && !self.point_tool)
+                || !visible(hit)
+        }) {
+            reader.pending_hit = None;
+        }
         if self.pagination_index.is_none()
             && self.pagination_error.is_none()
             && (reader.count_plan_started
@@ -2242,38 +2424,6 @@ impl ReaderApp {
                 pane.annotations = annotations;
             }
         }
-        if reader.highlight != self.spoken_range
-            || reader
-                .panes
-                .iter()
-                .flatten()
-                .any(|pane| pane.highlight != self.spoken_range)
-        {
-            reader.highlight = self.spoken_range;
-            for (slot, pane) in reader
-                .panes
-                .iter_mut()
-                .enumerate()
-                .filter_map(|(slot, pane)| {
-                    pane.as_mut()
-                        .filter(|pane| pane.ready)
-                        .map(|pane| (slot, pane))
-                })
-            {
-                pane.highlight = self.spoken_range;
-                let ranges = self
-                    .spoken_range
-                    .map(|(start, end)| self.chromium_ranges(start, end, pane.chapter))
-                    .unwrap_or_default();
-                pane.surface.command(&BookCommand::Highlight {
-                    revision: pane.revision,
-                    ranges,
-                })?;
-                if let Some(start) = self.chromium_follow_target(slot, pane.chapter) {
-                    pane.follow_location(start)?;
-                }
-            }
-        }
         if reader.turn_ready() {
             self.maybe_prefetch_audio(ui.ctx());
             self.prefetch_next_chapter();
@@ -2289,6 +2439,33 @@ impl ReaderApp {
             } else {
                 Duration::from_millis(8)
             });
+        Ok(())
+    }
+    fn sync_chromium_speech(&self, reader: &mut CefReader) -> Result<()> {
+        let generation_changed = reader.follow_generation != self.speech_generation;
+        reader.follow_generation = self.speech_generation;
+        for (slot, pane) in reader.panes.iter_mut().enumerate() {
+            let Some(pane) = pane.as_mut().filter(|pane| pane.ready) else {
+                continue;
+            };
+            if generation_changed || pane.highlight != self.spoken_range {
+                let ranges = self
+                    .spoken_range
+                    .map(|(start, end)| self.chromium_ranges(start, end, pane.chapter))
+                    .unwrap_or_default();
+                pane.surface.command(&BookCommand::Highlight {
+                    revision: pane.revision,
+                    ranges,
+                })?;
+                pane.highlight = self.spoken_range;
+                if let Some(start) = self.chromium_follow_target(slot, pane.chapter) {
+                    pane.location_flight.queue_follow(start);
+                }
+            }
+        }
+        if let Some(pane) = reader.panes[0].as_mut() {
+            pane.dispatch_follow()?;
+        }
         Ok(())
     }
     pub(super) fn chromium_follow_target(
@@ -2385,7 +2562,7 @@ impl ReaderApp {
             pane.revision.0 += 1;
             pane.configure_document()?;
         }
-        Self::poll_chromium_input(ui, pane.paint_rect(geometry, rect, 0)?, pane)?;
+        Self::poll_chromium_input(ui, pane.paint_rect(geometry, rect, 0)?, pane, false)?;
         let mut events = Vec::new();
         let previous_revision = pane.revision;
         CefReader::poll_pane(&reader.render, pane, &mut events, true)?;
@@ -2534,43 +2711,39 @@ impl ReaderApp {
         }
         Ok(())
     }
-    fn poll_chromium_input(ui: &mut Ui, rect: Rect, pane: &mut Pane) -> Result<()> {
+    fn poll_chromium_input(ui: &mut Ui, rect: Rect, pane: &mut Pane, picking: bool) -> Result<()> {
         if !pane.ready || pane.surface.is_closed() {
             return Ok(());
         }
         use reader_renderer_cef::welding::{EventModifiers, MouseAction, MouseButton, MouseEvent};
         let input = ui.input(|input| input.events.clone());
         let modifiers = ui.input(|input| input.modifiers);
-        let held = ui.input(|input| (input.pointer.primary_down(), input.pointer.secondary_down()));
         let flags = EventModifiers {
             shift: modifiers.shift,
             ctrl: modifiers.ctrl,
             alt: modifiers.alt,
             meta: modifiers.mac_cmd,
-            left_mouse_button: held.0,
-            right_mouse_button: held.1,
             ..Default::default()
         };
         for event in input {
             let (position, action, button) = match event {
                 egui::Event::PointerMoved(pos) => (pos, MouseAction::Moved, MouseButton::Left),
+                // Native hit queries own secondary clicks and the point tool.
+                // Forwarding these presses would collapse a selection, follow
+                // a link or generate a second, uncorrelated click.
                 egui::Event::PointerButton {
                     pos,
-                    button,
+                    button: egui::PointerButton::Primary,
                     pressed,
                     ..
-                } => (
+                } if !picking || !pressed => (
                     pos,
                     if pressed {
                         MouseAction::Pressed
                     } else {
                         MouseAction::Released
                     },
-                    if button == egui::PointerButton::Secondary {
-                        MouseButton::Right
-                    } else {
-                        MouseButton::Left
-                    },
+                    MouseButton::Left,
                 ),
                 _ => continue,
             };
@@ -2597,7 +2770,10 @@ impl ReaderApp {
                 y: (local.y * pane.scale).round() as i32,
                 button,
                 action,
-                modifiers: flags,
+                modifiers: EventModifiers {
+                    left_mouse_button: pane.captured_buttons & 1 != 0,
+                    ..flags
+                },
             })?;
         }
         Ok(())
@@ -2619,9 +2795,20 @@ impl ReaderApp {
                 ..
             } if chapter as usize == self.chapter => {
                 self.page = page as usize;
+                if self.follow_playback
+                    && self.selected.as_ref().is_some_and(|hit| {
+                        self.page_anchor(self.page)
+                            .is_some_and(|start| hit.locator < start)
+                            || self
+                                .page_anchor(self.page + self.spread_pages.max(1))
+                                .is_some_and(|end| hit.locator >= end)
+                    })
+                {
+                    self.selected = None;
+                    self.selection_anchor = None;
+                }
                 if !found && self.resume_locator == Some(from_source(location)) {
-                    // Legacy synthetic/image positions are replaced by the
-                    // actual DOM page/image anchor returned by the renderer.
+                    // Only use the fallback as an in-memory speech start.
                     self.resume_locator = start.map(from_source);
                 }
             }
@@ -2675,20 +2862,7 @@ impl ReaderApp {
                             self.lookup_chromium_hit(hit, position);
                         }
                     }
-                    "context_menu" => {
-                        reader.context_pending = false;
-                        if let Some(hit) = hit {
-                            self.selected =
-                                Some(layout::expand_word(&self.book.chapters[self.chapter], &hit));
-                        }
-                    }
-                    "click" if Instant::now() < reader.suppress_click_until => {}
-                    "click" if self.point_tool => {
-                        if let Some(hit) = hit {
-                            self.start_speech(Some(hit));
-                            self.point_tool = false;
-                        }
-                    }
+                    "click" if self.point_tool || Instant::now() < reader.suppress_click_until => {}
                     "click" => {
                         if self.dictionary_visible && !self.dictionary_pinned {
                             self.hide_dictionary();
@@ -2726,14 +2900,64 @@ impl ReaderApp {
                 }
             }
             NavigatorEvent::Hit {
-                location: Some(location),
-                ..
+                revision,
+                request_id,
+                chapter,
+                page,
+                location,
+                selection_start,
+                selection_end,
+                text,
             } => {
-                if let Some(position) = reader.hit_action.take()
-                    && let Some(hit) = self.chromium_hit(from_source(location), position)
+                let Some(request) = reader.pending_hit.take_if(|hit| hit.id == request_id) else {
+                    return Ok(());
+                };
+                if !request.matches(request_id, revision, chapter, page)
+                    || !reader.panes.iter().flatten().any(|pane| {
+                        pane.ready
+                            && pane.chapter == request.chapter
+                            && pane.revision == revision
+                            && pane.page == request.page
+                            && pane.requested_page == request.page
+                    })
                 {
-                    self.lookup_chromium_hit(hit, position);
-                    self.pending_center_tap = None;
+                    return Ok(());
+                }
+                let pos = request.position;
+                let hit = location.and_then(|loc| self.chromium_hit(from_source(loc), pos));
+                tracing::info!(target:"vobr_perf", phase="cef_hit_result", action=?request.action, chapter, page, found=hit.is_some(), selection=!text.is_empty(), node=location.map(|loc|loc.node), offset=location.map(|loc|loc.offset));
+                match request.action {
+                    HitAction::Context => {
+                        let target = if let (Some(start), Some(end)) =
+                            (selection_start, selection_end)
+                            && !text.trim().is_empty()
+                            && let Some(mut selected) = self.chromium_hit(from_source(start), pos)
+                        {
+                            selected.end = from_source(end);
+                            selected.text = text;
+                            self.selected = Some(selected.clone());
+                            Some(selected)
+                        } else {
+                            hit.map(|hit| {
+                                layout::expand_word(&self.book.chapters[request.chapter], &hit)
+                            })
+                        };
+                        reader.context_target = Some((request, target));
+                    }
+                    HitAction::Dictionary => {
+                        if let Some(hit) = hit {
+                            self.lookup_chromium_hit(hit, pos);
+                        }
+                    }
+                    HitAction::Speak if self.point_tool => {
+                        if let Some(hit) = hit {
+                            self.point_tool = false;
+                            self.start_speech(Some(hit));
+                        } else {
+                            self.notify("読み上げを始める本文の文字を選んでください");
+                        }
+                    }
+                    HitAction::Speak => {}
                 }
             }
             NavigatorEvent::Link {
@@ -2746,12 +2970,7 @@ impl ReaderApp {
                 self.pending_center_tap = None;
                 self.pending_page_turn = None;
                 let position = pos2(rect.left() + x as f32, rect.top() + y as f32);
-                if self.point_tool
-                    && let Some(hit) =
-                        location.and_then(|loc| self.chromium_hit(from_source(loc), position))
-                {
-                    self.start_speech(Some(hit));
-                    self.point_tool = false;
+                if self.point_tool {
                     return Ok(());
                 }
                 if let Some(hit) =
@@ -2832,7 +3051,8 @@ impl ReaderApp {
                     }
                     let count = atom.text[offset..].chars().next()?.len_utf8();
                     return Some(Hit {
-                        rect: Rect::from_min_size(position, vec2(1., self.settings.font_size)),
+                        // Popup anchor only. No native glyph bounds for EPUB.
+                        rect: Rect::from_min_max(position, position),
                         locator,
                         end: atom.locator_at(offset + count)?,
                         unit_id: layout::unit_id(chapter.id, index),
@@ -2896,119 +3116,17 @@ impl Drop for CefReader {
 #[cfg(test)]
 mod auxiliary_tests {
     use super::{
-        CompatibilityLayoutStamp, CountItem, CountPlanMessage, LocationFlight, Locator, PageFlight,
-        PositionAck, PrewarmAction, Revision, WarmPaneState, auxiliary_regions,
-        compatibility_layout, confirmed_page, discover_count_items, next_document_revision,
-        options, pane_target, prewarm_action, refresh_compatibility_layout, take_count_batch,
+        CountItem, CountPlanMessage, DeferredFrame, HitAction, LocationFlight, Locator, PageFlight,
+        PendingHit, PositionAck, PrewarmAction, Revision, WarmPaneState, auxiliary_regions,
+        confirmed_page, discover_count_items, next_document_revision, options, pane_target,
+        prewarm_action, take_count_batch,
     };
     use eframe::egui::{self, Id, Pos2, Rect, TextStyle, vec2};
-
-    #[test]
-    fn page_and_word_frames_keep_compatibility_pages_until_document_layout_changes() {
-        use std::sync::Arc;
-        let chapter = reader_core::parse_html(
-            "<html><body><p>一頁目の原文</p><p>次の頁</p></body></html>",
-            8,
-            "chapter.xhtml",
-            "",
-        )
-        .unwrap();
-        let starts: Vec<_> = chapter
-            .blocks
-            .iter()
-            .filter_map(|block| block.first_locator())
-            .map(Some)
-            .collect();
-        assert_eq!(starts.len(), 2);
-        let token = Arc::new(());
-        let mut stamp = None;
-        let mut pages = super::BookLayout::default();
-        let mut builds = 0;
-        let mut refresh = |chapter_id, revision, version: Arc<()>, invalidated| {
-            refresh_compatibility_layout(
-                &mut stamp,
-                CompatibilityLayoutStamp {
-                    chapter: chapter_id,
-                    revision: Revision(revision),
-                    starts_version: version,
-                },
-                invalidated,
-                || {
-                    builds += 1;
-                    pages = compatibility_layout(&chapter, &starts, Pos2::ZERO, 24.);
-                },
-            );
-            (pages.pages.as_ptr(), pages.pages[1].anchor, builds)
-        };
-        let original = refresh(8, 3, token.clone(), false);
-        for _ in 0..600 {
-            assert_eq!(
-                refresh(8, 3, token.clone(), false),
-                original,
-                "Page/Located/highlight frames must not rebuild source pages or hits"
-            );
-        }
-        assert_eq!(
-            refresh(8, 4, token.clone(), false).2,
-            2,
-            "font/DPI revision invalidates"
-        );
-        assert_eq!(
-            refresh(9, 4, token.clone(), false).2,
-            3,
-            "a different chapter invalidates"
-        );
-        let repaginated = Arc::new(());
-        assert_eq!(
-            refresh(9, 4, repaginated.clone(), false).2,
-            4,
-            "new confirmed starts invalidate even when the count/revision is unchanged"
-        );
-        assert_eq!(
-            refresh(9, 4, repaginated, true).2,
-            5,
-            "an explicitly cleared native compatibility layout must be restored"
-        );
-    }
-
-    #[test]
-    fn indexed_compatibility_hits_preserve_atoms_ruby_utf8_offsets_and_source_page_order() {
-        let text = "<p>前😀<ruby>漢字<rt>かんじ</rt></ruby>後。</p>".repeat(932);
-        let chapter = reader_core::parse_html(
-            &format!("<html><body>{text}</body></html>"),
-            8,
-            "chapter.xhtml",
-            "",
-        )
-        .unwrap();
-        let atoms = chapter.atoms();
-        let starts: Vec<_> = atoms
-            .iter()
-            .flat_map(|atom| atom.sources.iter().map(|span| Some(span.start_locator())))
-            .collect();
-        let layout = compatibility_layout(&chapter, &starts, Pos2::ZERO, 24.);
-        assert_eq!(layout.pages.len(), starts.len());
-        let mut page = 0;
-        for (atom_index, atom) in atoms.iter().enumerate() {
-            let mut preceding = 0;
-            for span in &atom.sources {
-                let hit = &layout.pages[page].hits[0];
-                let ch = atom.text[preceding..].chars().next().unwrap();
-                assert_eq!(layout.pages[page].anchor, starts[page]);
-                assert_eq!(hit.locator, span.start_locator());
-                assert_eq!(hit.unit_id, crate::layout::unit_id(chapter.id, atom_index));
-                assert_eq!(hit.offset, preceding);
-                assert_eq!(hit.text, ch.to_string());
-                assert_eq!(hit.end, atom.locator_at(preceding + ch.len_utf8()).unwrap());
-                preceding += span.len();
-                page += 1;
-            }
-        }
-    }
 
     fn count_item(chapter: usize) -> CountItem {
         CountItem {
             chapter,
+            nodes: Vec::new(),
             url: format!("vobr://test/{chapter}.xhtml"),
             width: 600.,
             height: 800.,
@@ -3286,6 +3404,23 @@ mod auxiliary_tests {
     }
 
     #[test]
+    fn delayed_hit_cannot_target_a_different_operation_page_or_chapter() {
+        let request = PendingHit {
+            id: 32,
+            action: HitAction::Speak,
+            position: Pos2::ZERO,
+            revision: Revision(2),
+            chapter: 5,
+            page: 9,
+        };
+        assert!(request.matches(32, Revision(2), 5, 9));
+        assert!(!request.matches(31, Revision(2), 5, 9));
+        assert!(!request.matches(32, Revision(1), 5, 9));
+        assert!(!request.matches(32, Revision(2), 6, 9));
+        assert!(!request.matches(32, Revision(2), 5, 8));
+    }
+
+    #[test]
     fn playback_locations_serialize_and_keep_only_the_latest_word() {
         let at = |offset| Locator {
             chapter: 0,
@@ -3318,6 +3453,32 @@ mod auxiliary_tests {
             flight.next_follow().is_none(),
             "unchanged ranges must not navigate again"
         );
+    }
+
+    #[test]
+    fn stop_during_delayed_follow_preserves_last_paint_and_seeks_the_latest_word() {
+        let at = |offset| Locator {
+            chapter: 3,
+            node: 19,
+            offset,
+        };
+        let mut flight = LocationFlight::default();
+        let painted = flight.begin(at(0), true);
+        flight.complete(painted.id, at(0)).unwrap();
+        let late = flight.begin(at(3), true);
+        assert_eq!(flight.saveable(true, false), Some(at(0)));
+        assert_eq!(flight.stopped_target(), Some(at(3)));
+        flight.queue_follow(at(9));
+        let final_word = flight.stopped_target().unwrap();
+        assert_eq!(final_word, at(9));
+        flight.cancel_follow();
+        let restore = flight.begin(final_word, false);
+        assert!(flight.complete(late.id, at(3)).is_none());
+        assert!(flight.saveable(true, false).is_none());
+        flight.complete(restore.id, at(9)).unwrap();
+        assert!(flight.saveable(false, true).is_none());
+        assert_eq!(flight.saveable(false, false), Some(at(9)));
+        assert!(flight.stopped_target().is_none());
     }
 
     #[test]
@@ -3389,6 +3550,30 @@ mod auxiliary_tests {
         assert!(flight.pending_follow.is_none());
         assert!(flight.complete(current.id, location).is_some());
         assert!(flight.next_follow().is_none());
+    }
+
+    #[test]
+    fn delayed_paint_cannot_publish_page_zero_or_lose_a_same_page_highlight() {
+        let mut frame = DeferredFrame::default();
+        let mut flight = PageFlight::default();
+        let revision = Revision(4);
+        flight.begin(revision, 3);
+        for generation in [7, 8, 9] {
+            assert!(!flight.finish_paint(generation, Some(6)));
+            assert!(!frame.publish(true, flight.target.is_none()));
+        }
+        assert_eq!(
+            flight.position(Revision(3), 3, 3, false),
+            PositionAck::Stale
+        );
+        assert_eq!(flight.position(revision, 3, 3, false), PositionAck::Fresh);
+        assert!(!flight.finish_paint(9, Some(9)));
+        assert!(!frame.publish(false, flight.target.is_none()));
+        assert!(flight.finish_paint(10, Some(9)));
+        assert!(frame.publish(true, flight.target.is_none()));
+        assert!(!frame.publish(true, false));
+        assert!(frame.publish(false, true));
+        assert!(!frame.publish(false, true));
     }
 
     #[test]

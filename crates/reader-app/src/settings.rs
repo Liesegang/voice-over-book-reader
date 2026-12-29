@@ -367,6 +367,17 @@ impl ReaderApp {
         let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
         let palette = Palette::for_settings(&self.settings);
         ui.painter().rect_filled(rect, 2., palette.paper);
+        if self.chromium_settings_preview(ui, rect, palette) {
+            ui.painter().rect_stroke(
+                rect,
+                2.,
+                Stroke::new(1., p.border),
+                egui::StrokeKind::Inside,
+            );
+            ui.add_space(6.);
+            ui.label(RichText::new("現在の画面比率").size(11.).color(p.muted));
+            return;
+        }
         let (chapter, book_id, rtl) = self.settings_preview_source();
         let content = reading_surface::content_rect(
             Rect::from_min_size(egui::Pos2::ZERO, extent),

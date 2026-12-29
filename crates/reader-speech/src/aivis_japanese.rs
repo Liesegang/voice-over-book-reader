@@ -106,6 +106,19 @@ pub(crate) struct PreparedJapanese {
     pub text: String,
     pub phones: Vec<Phone>,
 }
+/// A separator isolated by the chunk boundary, not an alignment failure.
+/// Only the streaming reader can advance to the next source chunk.
+#[derive(Debug)]
+pub(crate) struct NonSpeech;
+
+impl std::fmt::Display for NonSpeech {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("記号だけのため読み上げる音がありません")
+    }
+}
+
+impl std::error::Error for NonSpeech {}
+
 pub(crate) struct JapaneseFrontend {
     processor: JPreprocess<DefaultTokenizer>,
 }
@@ -256,9 +269,15 @@ impl JapaneseFrontend {
             }
         }
         ensure!(
-            label_cursor == label_phones.len() && label_cursor > 0,
-            "Text contains unresolved phonemes"
+            label_cursor == label_phones.len(),
+            "NJD left unconsumed full-context phonemes"
         );
+        if label_cursor == 0 {
+            if text.chars().all(|c| !c.is_alphanumeric() || c == 'ー') {
+                return Err(NonSpeech.into());
+            }
+            anyhow::bail!("日本語の読みを解析できませんでした（発音ラベルなし）");
+        }
         phones.push(Phone {
             id: 0,
             tone: 0,
@@ -419,6 +438,25 @@ mod tests {
                 .all(|p| p.source == Some(0..15))
         );
     }
+    #[test]
+    fn only_unvoiced_separators_have_no_speech() {
+        let frontend = JapaneseFrontend::new().unwrap();
+        for text in ["。", "――", "※", "）", "…"] {
+            assert!(frontend.prepare(text).unwrap_err().is::<NonSpeech>());
+        }
+        for text in ["※東京です。", "…明日。", "25%", "μF"] {
+            assert!(
+                frontend
+                    .prepare(text)
+                    .unwrap()
+                    .phones
+                    .iter()
+                    .any(|phone| { phone.source.is_some() && (1..103).contains(&phone.id) })
+            );
+        }
+        assert!(!frontend.prepare("　").unwrap_err().is::<NonSpeech>());
+    }
+
     #[test]
     fn literal_dashes_and_separate_long_vowels_do_not_abort_prose() {
         let frontend = JapaneseFrontend::new().unwrap();

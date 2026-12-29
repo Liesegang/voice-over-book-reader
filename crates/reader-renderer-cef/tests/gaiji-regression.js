@@ -1,7 +1,8 @@
 (async()=>{
 const check=(ok,message)=>{if(!ok)throw Error(message);},b=globalThis.__vobrBook;
 const base={flow:'reflowable',writing:'horizontal',margins:[48,60,48,60],font_family:null,font_size:24,line_height:1.6,letter_spacing:0,ruby_scale:.5,show_ruby:true,fixed_viewport:null,background:[255,255,255],foreground:[20,30,40],adapt_monochrome_images:false};
-const configure=async(revision,options)=>{await b.dispatch({type:'configure',revision,chapter:3,nodes:[],options});const events=b.drain();check(!events.some(e=>e.type==='error'),JSON.stringify(events));return events.find(e=>e.type==='pagination');};
+const bindings=b.testing.originalNodes.map(({path,dom,text},node)=>({path,node,tag:dom.localName?.toLowerCase(),text}));
+const configure=async(revision,options)=>{await b.dispatch({type:'configure',revision,chapter:3,nodes:bindings,options});const events=b.drain();check(!events.some(e=>e.type==='error'),JSON.stringify(events));return events.find(e=>e.type==='pagination');};
 const pixel=(image,x,y)=>{const canvas=document.createElementNS('http://www.w3.org/1999/xhtml','canvas');canvas.width=image.naturalWidth;canvas.height=image.naturalHeight;const ctx=canvas.getContext('2d');ctx.drawImage(image,0,0);return Array.from(ctx.getImageData(x,y,1,1).data);};
 const glyph=document.getElementById('glyph'),colored=document.getElementById('colored'),gradient=document.getElementById('gradient');
 const sources=[glyph,colored,gradient].map(image=>image.getAttribute('src'));
@@ -22,7 +23,7 @@ const ranges=[{chapter:3,node:text.node,start:0,end:b.testing.byteLength(String.
 await b.dispatch({type:'annotations',revision:2,ranges});await b.dispatch({type:'highlight',revision:2,ranges});await b.dispatch({type:'clear_highlight',revision:2});
 check(CSS.highlights.get('vobr-annotations')?.size===1&&!CSS.highlights.has('vobr-speech'),'Annotations survive speech clear');
 const frame=document.createElementNS('http://www.w3.org/1999/xhtml','iframe');frame.style.cssText='position:fixed;inset:0;border:0;width:100vw;height:100vh;opacity:0;pointer-events:none';const loaded=new Promise(resolve=>frame.onload=resolve);frame.src=location.href;document.body.append(frame);await loaded;
-const counter=globalThis.__vobrInstallNavigator(frame.contentWindow);await counter.dispatch({type:'configure',revision:1,chapter:3,nodes:[],options:{...dark,adapt_monochrome_images:false}});const index=counter.drain().find(e=>e.type==='pagination');
+const counter=globalThis.__vobrInstallNavigator(frame.contentWindow);await counter.dispatch({type:'configure',revision:1,chapter:3,nodes:bindings,options:{...dark,adapt_monochrome_images:false}});const index=counter.drain().find(e=>e.type==='pagination');
 check(JSON.stringify(index.page_starts)===JSON.stringify(recolored.page_starts),'Unmodified counter geometry equals themed visible document');frame.remove();
 await configure(3,{...base,adapt_monochrome_images:true});check(JSON.stringify(pixel(glyph,8,8))==='[20,30,40,255]','Light palette reuses original mask');
 check(document.querySelectorAll('*').length===count&&b.testing.originalNodes.length===ids&&b.testing.originalNodes[node].dom===glyph,'No wrappers or source renumbering');
