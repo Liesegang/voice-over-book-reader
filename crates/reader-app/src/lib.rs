@@ -113,7 +113,11 @@ pub fn run_native_shell() -> anyhow::Result<()> {
         bootstrap::configure_gpu(&mut native)?;
     }
     #[cfg(target_os = "macos")]
-    open_documents::register();
+    {
+        // None makes eframe replace the bundle's Dock icon with the egui logo.
+        native.viewport = native.viewport.with_icon(eframe::egui::IconData::default());
+        open_documents::register();
+    }
     let result = eframe::run_native(
         "Voice Over Book Reader",
         native,

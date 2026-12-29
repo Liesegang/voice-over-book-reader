@@ -146,7 +146,12 @@ def package(root: Path, target: str, output_dir: Path, cef_path: Path | None = N
             app = staging / "Voice Over Book Reader.app"
             executable_dir = app / "Contents" / "MacOS"
             executable_dir.mkdir(parents=True)
+            icon = root / "installer/macos/assets/voice-over-book-reader.icns"
+            resources = app / "Contents" / "Resources"
+            resources.mkdir()
+            shutil.copy2(icon, resources / icon.name)
             plist = {
+                "CFBundleIconFile": icon.name,
                 "CFBundleName": "Voice Over Book Reader", "CFBundleDisplayName": "Voice Over Book Reader", "CFBundleExecutable": "voice-over-book-reader",
                 "CFBundleIdentifier": "jp.liesegang.voice-over-book-reader", "CFBundlePackageType": "APPL",
                 "CFBundleShortVersionString": version, "CFBundleVersion": version,

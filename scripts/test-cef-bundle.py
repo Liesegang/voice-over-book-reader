@@ -198,7 +198,10 @@ class CefPackageTests(unittest.TestCase):
                 package = base.packager.package(root, "aarch64-apple-darwin", root / "packages", sdk)
             with zipfile.ZipFile(package) as archive:
                 cef.validate_archive(archive, package.stem + "/", "aarch64-apple-darwin")
-                plist = plistlib.loads(archive.read(package.stem + "/Voice Over Book Reader.app/Contents/Info.plist"))
+                contents = package.stem + "/Voice Over Book Reader.app/Contents/"
+                plist = plistlib.loads(archive.read(contents + "Info.plist"))
+                icon = archive.read(contents + "Resources/" + plist["CFBundleIconFile"])
+                self.assertEqual(struct.unpack(">4sI", icon[:8]), (b"icns", len(icon)))
                 epub = next(doc for doc in plist["CFBundleDocumentTypes"] if "epub" in doc["CFBundleTypeExtensions"])
                 self.assertEqual(epub["LSHandlerRank"], "Alternate")
                 self.assertIn("org.idpf.epub-container", epub["LSItemContentTypes"])

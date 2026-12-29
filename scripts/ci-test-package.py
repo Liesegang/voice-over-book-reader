@@ -75,6 +75,9 @@ class AdHocSigningContract:
 
 class PackageTests(unittest.TestCase):
     def fixture(self, root: Path) -> dict:
+        icon = Path("installer/macos/assets/voice-over-book-reader.icns")
+        (root / icon).parent.mkdir(parents=True)
+        (root / icon).write_bytes((Path(__file__).resolve().parents[1] / icon).read_bytes())
         for relative, content in {
             "assets/fonts/LICENSE-NotoSans.txt": "Font license fixture",
             "crates/reader-speech/vendor/sonic/LICENSE": "Sonic license fixture",
