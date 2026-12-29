@@ -706,7 +706,24 @@ impl ReaderApp {
         }
     }
     fn launch_window(&self, path: Option<&std::path::Path>) -> anyhow::Result<()> {
-        let mut command = Command::new(std::env::current_exe()?);
+        let executable = std::env::current_exe()?;
+        #[cfg(target_os = "macos")]
+        let bundle = executable
+            .ancestors()
+            .nth(3)
+            .filter(|root| root.extension().is_some_and(|ext| ext == "app"));
+        #[cfg(target_os = "macos")]
+        let mut command = if let Some(bundle) = bundle {
+            // A raw child process opens behind the library on macOS. Launch
+            // the exact bundle, not another installed version with the same ID.
+            let mut open = Command::new("/usr/bin/open");
+            open.arg("-n").arg(bundle).arg("--args");
+            open
+        } else {
+            Command::new(&executable)
+        };
+        #[cfg(not(target_os = "macos"))]
+        let mut command = Command::new(executable);
         command.arg("--data-dir").arg(self.store.data_dir());
         if let Some(path) = path {
             command.arg("--reader").arg(path);
@@ -721,6 +738,11 @@ impl ReaderApp {
         {
             use std::os::windows::process::CommandExt;
             command.creation_flags(0x08000000);
+        }
+        #[cfg(target_os = "macos")]
+        if bundle.is_some() {
+            anyhow::ensure!(command.status()?.success(), "Launch Services failed");
+            return Ok(());
         }
         command.spawn()?;
         Ok(())
@@ -2444,13 +2466,7 @@ impl ReaderApp {
             return;
         }
         if let Some(error) = &self.open_error {
-            ui.painter().text(
-                rect.center(),
-                Align2::CENTER_CENTER,
-                error,
-                FontId::proportional(15.),
-                p.ink,
-            );
+            reader_error(ui, rect, error.clone(), p);
             return;
         }
         if self.book.chapters.is_empty() {
@@ -3381,6 +3397,7 @@ impl ReaderApp {
         self.speaking = false;
         self.spoken_range = None;
         self.speech_state.clear();
+        self.speech_progress.clear();
     }
     fn poll_speech(&mut self) {
         loop {
@@ -3394,6 +3411,9 @@ impl ReaderApp {
             match event.kind {
                 SpeechEventKind::State(state) => {
                     self.speaking = matches!(state, SpeechState::Playing | SpeechState::Preparing);
+                    if !matches!(state, SpeechState::Preparing) {
+                        self.speech_progress.clear();
+                    }
                     self.speech_state = match state {
                         SpeechState::Preparing => "準備中",
                         SpeechState::Playing => "再生中",
@@ -3978,6 +3998,10 @@ impl eframe::App for ReaderApp {
                     });
                 });
         }
+        #[cfg(target_os = "macos")]
+        for path in crate::open_documents::take() {
+            self.open_document(path);
+        }
         for file in ctx.input(|i| i.raw.dropped_files.clone()) {
             self.open_document(file.path().to_path_buf());
         }
@@ -4170,7 +4194,18 @@ fn strip_tags(html: &str) -> String {
         .replace("&gt;", ">")
 }
 
-fn book_argument(args: &[String]) -> Option<PathBuf> {
+fn reader_error(ui: &Ui, rect: Rect, message: String, p: Palette) {
+    let galley = ui.painter().layout(
+        message,
+        FontId::proportional(15.),
+        p.ink,
+        (rect.width() - 48.).max(1.),
+    );
+    let origin = rect.center() - galley.size() * 0.5;
+    ui.painter().galley(origin, galley, p.ink);
+}
+
+pub(super) fn book_argument(args: &[String]) -> Option<PathBuf> {
     let mut args = args.iter();
     while let Some(arg) = args.next() {
         if matches!(

@@ -5,6 +5,62 @@ use std::{
     path::{Path, PathBuf},
 };
 
+pub(crate) fn initialize_runtime(library: &Path) -> Result<()> {
+    // ort's dynamic loader can panic for a corrupt/old override library.
+    let created = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        ort::init_from(library.to_string_lossy())
+            .with_name("voice-over-book-reader")
+            .commit()
+    }))
+    .map_err(|_| anyhow::anyhow!("ONNX Runtimeを初期化できません。ライブラリの互換性またはORT_DYLIB_PATHを確認し、読書ウィンドウを開き直してください"))??;
+    if created {
+        #[cfg(target_os = "macos")]
+        register_environment_cleanup()?;
+    }
+    Ok(())
+}
+
+// ort rc.10 keeps a non-dropping process-global Environment. With ORT 1.22
+// on macOS, letting dyld destroy it implicitly calls WebGpuContextFactory's
+// cleanup after its mutex is gone, even for CPU inference.
+#[cfg(target_os = "macos")]
+fn register_environment_cleanup() -> Result<()> {
+    unsafe extern "C" {
+        fn atexit(callback: extern "C" fn()) -> std::ffi::c_int;
+    }
+    extern "C" fn release() {
+        use ort::AsPointer;
+        // SAFETY: registered only for the successful first commit. The app
+        // joins inference workers before returning from main. Static Rust
+        // items have no destructor, so this is the sole release of that ref.
+        if let Ok(env) = ort::environment::get_environment() {
+            unsafe { (ort::api().ReleaseEnv)(env.ptr().cast_mut()) };
+        }
+    }
+    // SAFETY: the callback has process lifetime and takes no arguments.
+    ensure!(
+        unsafe { atexit(release) } == 0,
+        "Cannot register ORT cleanup"
+    );
+    Ok(())
+}
+
+pub(crate) fn session_builder() -> ort::Result<ort::session::builder::SessionBuilder> {
+    let builder = ort::session::Session::builder()?;
+    // On macOS CEF uses Chromium's allocator for the host process. Its
+    // single-allocation limit is below 2 GiB. ORT's CPU arena doubles even
+    // for small Japanese BERT tensors, and Chromium can trap before ORT can
+    // retry. Allocate tensors directly instead.
+    #[cfg(target_os = "macos")]
+    let builder = builder.with_execution_providers([
+        ort::execution_providers::CPUExecutionProvider::default()
+            .with_arena_allocator(false)
+            .build()
+            .error_on_failure(),
+    ])?;
+    Ok(builder)
+}
+
 pub(crate) fn cuda_available() -> bool {
     #[cfg(windows)]
     {

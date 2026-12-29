@@ -38,6 +38,7 @@ Local ONNX inference; Japanese pronunciation resources download separately.
 ### AivisSpeech
 
 Run compatible AIVMX models natively, or connect to a separately installed Engine.
+With automatic downloads enabled, the first native preview or reading fetches the default まお model, Japanese BERT and runtime if missing.
 Select the model's voice/style. Model and BERT assets have separate licenses.
 
 ### Windows voices
@@ -87,6 +88,7 @@ Local neural speech downloads additional assets on first use.
 Speech models and optional inference runtimes are separate from the installer and ZIP.
 
 **macOS:** choose the Apple Silicon or Intel ZIP and extract its `.app` bundle.
+Use Finder's **Open With** to open an EPUB without changing the default reader.
 
 **Linux x64:** extract the ZIP.
 Install GTK 3, WebKitGTK 4.1, ALSA, and the platform display libraries.

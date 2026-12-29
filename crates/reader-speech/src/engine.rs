@@ -97,9 +97,13 @@ impl SpeechController {
         let worker_epoch = epoch.clone();
         let prefetch_epoch = Arc::new(AtomicU64::new(0));
         let worker_prefetch_epoch = prefetch_epoch.clone();
-        thread::Builder::new()
+        let worker = thread::Builder::new()
             .name("reader-speech-playback".into())
             .spawn(move || run(rx, tx, worker_epoch, worker_prefetch_epoch, config))?;
+        #[cfg(target_os = "macos")]
+        audio::track_audio_worker(worker);
+        #[cfg(not(target_os = "macos"))]
+        drop(worker);
         Ok(Self {
             commands,
             events,
@@ -410,7 +414,7 @@ fn run(
     // cache, so synthesis can finish the chapter even while playback is paused.
     let (produced_tx, produced) = mpsc::channel();
     let synth_epoch = epoch.clone();
-    let _ = thread::Builder::new()
+    let synthesis = thread::Builder::new()
         .name("reader-speech-synthesis".into())
         .spawn(move || synthesize_jobs(job_rx, produced_tx, synth_epoch, prefetch_epoch));
     let mut generation = 0;
@@ -531,6 +535,8 @@ fn run(
                 if let Some(player) = &player {
                     player.stop();
                 }
+                #[cfg(target_os = "macos")]
+                drop(player.take());
                 state(&events, generation, SpeechState::Stopped);
                 generation = 0;
             }
@@ -708,6 +714,8 @@ fn run(
                 }
             } else if producer_done && generation != 0 {
                 // Completion is emitted once, not on each clock tick.
+                #[cfg(target_os = "macos")]
+                drop(player.take());
                 state(&events, generation, SpeechState::Finished);
                 generation = 0;
             }
@@ -715,6 +723,12 @@ fn run(
     }
     if let Some(player) = player {
         player.stop();
+    }
+    drop(jobs);
+    if let Ok(worker) = synthesis
+        && worker.join().is_err()
+    {
+        tracing::error!("Speech synthesis worker panicked during shutdown");
     }
 }
 

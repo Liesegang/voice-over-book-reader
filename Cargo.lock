@@ -6106,6 +6106,7 @@ dependencies = [
  "pollster 0.4.0",
  "serde",
  "serde_json",
+ "tempfile",
  "thiserror 2.0.21",
  "tracing",
  "welding",
@@ -8361,6 +8362,7 @@ name = "voice-over-book-reader"
 version = "0.3.2"
 dependencies = [
  "anyhow",
+ "cc",
  "eframe",
  "egui_extras",
  "flate2",

@@ -17,9 +17,9 @@ pub fn runtime(data_dir: &Path) -> Result<Runtime<'static>> {
         if let Some(runtime) = slot.borrow().as_ref() {
             return Ok(runtime.clone());
         }
-        let cache = data_dir
-            .join("chromium")
-            .join(std::process::id().to_string());
+        let cache = data_dir.join("chromium");
+        #[cfg(not(target_os = "macos"))]
+        let cache = cache.join(std::process::id().to_string());
         std::fs::create_dir_all(&cache)?;
         #[cfg(windows)]
         let runtime = BOOTSTRAP.with(|bootstrap| {
@@ -31,8 +31,11 @@ pub fn runtime(data_dir: &Path) -> Result<Runtime<'static>> {
                 .map_err(anyhow::Error::from)
         })?;
         #[cfg(not(windows))]
-        let runtime =
-            Runtime::initialize_sandboxed(cef_directory()?, &cache, Some(helper_path()?))?;
+        let runtime = {
+            let directory = cef_directory()?;
+            let helper = helper_path(&directory);
+            Runtime::initialize_sandboxed(directory, &cache, Some(helper))?
+        };
         *slot.borrow_mut() = Some(runtime.clone());
         crate::latency::event("chromium_runtime_ready", 0);
         Ok(runtime)
@@ -76,7 +79,10 @@ fn shutdown() {
 }
 
 fn cef_directory() -> Result<PathBuf> {
-    let executable = std::env::current_exe()?;
+    cef_directory_for(&std::env::current_exe()?)
+}
+
+fn cef_directory_for(executable: &Path) -> Result<PathBuf> {
     let directory = executable
         .parent()
         .context("Application directory is unavailable")?;
@@ -140,6 +146,10 @@ pub fn direct_entry() -> Result<()> {
     }
     #[cfg(not(windows))]
     {
+        // macOS always launches a separate signed Helper.app. Do not probe the
+        // browser process with CefExecuteProcess: that loads Chromium even for
+        // the library and TXT, and CEF rejects a second load on the first EPUB.
+        #[cfg(not(target_os = "macos"))]
         if let Some(code) = Runtime::dispatch_subprocess(&cef_directory()?)? {
             std::process::exit(code);
         }
@@ -147,6 +157,17 @@ pub fn direct_entry() -> Result<()> {
         shutdown();
         result
     }
+}
+
+#[cfg(target_os = "macos")]
+pub fn prepare_macos_application(args: &[String]) -> Result<()> {
+    let epub = crate::app::book_argument(args)
+        .as_deref()
+        .and_then(Path::extension)
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("epub"));
+    let directory = epub.then(cef_directory).transpose()?;
+    Runtime::prepare_macos_application(directory.as_deref())?;
+    Ok(())
 }
 
 pub fn configure_gpu(native: &mut eframe::NativeOptions) -> Result<()> {
@@ -193,16 +214,15 @@ pub fn configure_gpu(native: &mut eframe::NativeOptions) -> Result<()> {
 }
 
 #[cfg(not(windows))]
-fn helper_path() -> Result<PathBuf> {
+fn helper_path(directory: &Path) -> PathBuf {
     #[cfg(target_os = "macos")]
     {
-        return Ok(cef_directory()?.join(
-            "voice-over-book-reader Helper.app/Contents/MacOS/voice-over-book-reader Helper",
-        ));
+        directory
+            .join("voice-over-book-reader Helper.app/Contents/MacOS/voice-over-book-reader Helper")
     }
     #[cfg(not(target_os = "macos"))]
     {
-        Ok(cef_directory()?.join("voice-over-book-reader-cef-helper"))
+        directory.join("voice-over-book-reader-cef-helper")
     }
 }
 
@@ -211,4 +231,26 @@ pub fn run_helper() -> Result<()> {
     std::process::exit(Runtime::run_subprocess_helper(&cef_directory()?)?);
     #[cfg(windows)]
     anyhow::bail!("Windows renderer subprocesses use the sandbox bootstrap executable");
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn browser_and_sandboxed_children_resolve_the_same_framework() {
+        let contents = Path::new("/Applications/Voice Over Book Reader.app/Contents");
+        let browser = contents.join("MacOS/voice-over-book-reader");
+        let frameworks = cef_directory_for(&browser).unwrap();
+        assert_eq!(frameworks, contents.join("Frameworks"));
+        assert_eq!(
+            cef_directory_for(&helper_path(&frameworks)).unwrap(),
+            frameworks
+        );
+        for role in ["Renderer", "GPU", "Plugin", "Alerts"] {
+            let helper = format!("voice-over-book-reader Helper ({role})");
+            let executable = frameworks.join(format!("{helper}.app/Contents/MacOS/{helper}"));
+            assert_eq!(cef_directory_for(&executable).unwrap(), frameworks);
+        }
+    }
 }

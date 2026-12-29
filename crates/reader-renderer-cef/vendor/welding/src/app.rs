@@ -180,6 +180,20 @@ mod cef_backed {
         }
     }
 
+    // Without a browser-process handler CEF falls back to its native AppKit
+    // pump, even with external_message_pump set. Running that pump in a winit
+    // redraw callback recursively dispatches native events.
+    #[cfg(target_os = "macos")]
+    cef::wrap_browser_process_handler! {
+        struct WeldBrowserProcessHandler {}
+
+        impl BrowserProcessHandler {
+            fn on_schedule_message_pump_work(&self, delay_ms: i64) {
+                crate::mac_application::schedule_pump(delay_ms);
+            }
+        }
+    }
+
     cef::wrap_app! {
         pub(crate) struct WeldApp {
             switches: Arc<Vec<(String, Option<String>)>>,
@@ -199,6 +213,11 @@ mod cef_backed {
                     // the registrar accepts a C int on every platform.
                     registrar.add_custom_scheme(Some(&scheme), options as _);
                 }
+            }
+
+            #[cfg(target_os = "macos")]
+            fn browser_process_handler(&self) -> Option<cef::BrowserProcessHandler> {
+                Some(WeldBrowserProcessHandler::new())
             }
 
             fn render_process_handler(&self) -> Option<cef::RenderProcessHandler> {

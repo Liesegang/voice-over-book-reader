@@ -127,10 +127,7 @@ impl TtsProvider for KokoroOnnxProvider {
                 }
                 Err(error) => return Err(error),
             };
-            // ort's dynamic loader can panic for a corrupt/old override DLL.
-            // Preserve the synthesis worker and surface a normal provider error.
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| ort::init_from(library.to_string_lossy()).with_name("yomi-kokoro").commit()))
-                .map_err(|_| anyhow::anyhow!("ONNX Runtimeを初期化できません。ランタイムまたはORT_DYLIB_PATHを確認し、読書ウィンドウを開き直してください"))??;
+            kokoro_ort_assets::initialize_runtime(&library)?;
             // Runtime preparation may have fallen back before a Session exists.
             // Choose the CPU model here as well, rather than running FP32 on CPU.
             let (model, use_gpu) =
@@ -339,7 +336,7 @@ fn prepare_model(
 }
 
 fn build_session(model: &Path, gpu: bool) -> Result<Session> {
-    let builder = Session::builder()?
+    let builder = kokoro_ort_assets::session_builder()?
         .with_optimization_level(GraphOptimizationLevel::Level3)?
         .with_intra_threads(8)?
         .with_inter_threads(1)?;

@@ -76,7 +76,9 @@ It neither launches AivisSpeech Engine nor links its or Style-Bert-VITS2's Pytho
 The existing `aivis` HTTP provider remains a separate choice.
 
 Native setup can read existing Engine model and BERT files without modifying them.
-Otherwise, it downloads pinned assets directly: まお 1.2.0 and the audited Japanese BERT model.
+With automatic downloads enabled, the picker offers まお 1.2.0 even before installation.
+The first preview or reading obtains missing pinned assets: the selected default
+model, Japanese BERT and ONNX Runtime. Refreshing the list alone does not download them.
 The まお AIVMX is 258,037,076 bytes, under ACML 1.0; its SHA-256 is:
 
 ```text
@@ -285,7 +287,7 @@ On that RTX 3090, Kokoro generated 18.75 seconds of Japanese audio from 100 char
 
 Ryzen 3900X CPU quantized synthesis used an old `directml` profile. It took 24.3 to 25.0 seconds for 18.6 seconds of the same passage, or 29.33 seconds cold. Prepared audio works with CPU inference. Measured uncached generation cannot sustain live 10x in that environment. Neither result includes an asset download.
 
-The native C ABI packages are configured for Windows x64, macOS arm64/x64, and Linux x64. macOS/Linux speech and device behavior still need native validation.
+The native C ABI packages are configured for Windows x64, macOS arm64/x64, and Linux x64. On Apple Silicon the packaged EPUB reader played native まお through Core Audio with synchronized highlights. This does not validate Intel Mac, Linux, or other speech providers.
 
 A local test opened an AAC M4B with chapter metadata and sought to six seconds. The native decoder and output device then played it to completion at 10x.
 

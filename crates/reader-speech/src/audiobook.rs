@@ -88,9 +88,13 @@ impl AudiobookPlayer {
         let position = Arc::new(AtomicU64::new(0));
         let worker_epoch = epoch.clone();
         let worker_position = position.clone();
-        thread::Builder::new()
+        let worker = thread::Builder::new()
             .name("reader-audiobook".into())
             .spawn(move || playback_loop(decoder, rx, tx, worker_epoch, worker_position))?;
+        #[cfg(target_os = "macos")]
+        crate::audio::track_audio_worker(worker);
+        #[cfg(not(target_os = "macos"))]
+        drop(worker);
         Ok(Self {
             info,
             commands,

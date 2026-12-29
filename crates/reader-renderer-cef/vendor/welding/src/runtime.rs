@@ -14,11 +14,14 @@ use crate::error::WeldError;
 ///
 /// # Subprocess Tax — Read This First
 ///
-/// CEF re-executes this binary as its renderer/GPU/utility subprocesses. You
-/// must call [`CefRuntime::execute_process_from`] **as the first line of
+/// On macOS, prepare the NSApplication subclass before creating the UI and
+/// use a separate sandboxed helper via `CefRuntime::execute_helper_from`.
+/// On systems where CEF re-executes this binary for subprocesses, you
+/// must call `CefRuntime::execute_process_from` **as the first line of
 /// `main()`** and `std::process::exit` immediately if it returns `Some(code)`:
 ///
 /// ```no_run
+/// # #[cfg(not(target_os = "macos"))]
 /// fn main() {
 ///     let cef_path = std::env::var("CEF_PATH").expect("CEF_PATH required");
 ///     let sandbox = welding::CefSandboxMode::UnsandboxedTrustedContent;
@@ -30,6 +33,8 @@ use crate::error::WeldError;
 ///     let config = welding::CefRuntimeConfig::new(cef_path, sandbox);
 ///     // now safe to call CefRuntime::initialize(config) and create browsers
 /// }
+/// # #[cfg(target_os = "macos")]
+/// # fn main() {}
 /// ```
 #[derive(Clone, Debug)]
 pub struct CefRuntimeConfig {
@@ -67,8 +72,8 @@ pub struct CefRuntimeConfig {
     /// packaging requirements.
     pub sandbox: CefSandboxMode,
 
-    /// Path to the subprocess helper executable. `None` = re-use this binary
-    /// (requires calling [`CefRuntime::execute_process_from`] at `main()` start).
+    /// Path to the subprocess helper executable. macOS defaults to the
+    /// application bundle's matching Helper.app.
     pub browser_subprocess_path: Option<PathBuf>,
 
     /// Persistent cache directory. `None` = in-memory / temporary.
@@ -138,14 +143,14 @@ mod cef_backed {
     use cef::args::Args;
     use cef::*;
 
-    // Minimal no-op App impl: CEF requires an App on all initialize paths; this
-    // satisfies that without requiring callers to depend on the cef crate.
-    #[derive(Clone)]
     /// CEF global runtime under `cef-runtime`. The `cef` crate (via `cef-dll-sys`)
     /// owns the process-global CEF state; this struct is a thin RAII drop-guard
     /// that calls `cef::shutdown` when dropped.
     pub struct CefRuntime {
         pub(super) config: CefRuntimeConfig,
+        // Drop only after CefShutdown has returned, on the initializing thread.
+        #[cfg(target_os = "macos")]
+        _framework: MacFramework,
     }
 
     /// Borrowed sandbox context supplied by CEF's Windows bootstrap executable.
@@ -238,13 +243,69 @@ mod cef_backed {
         }
     }
 
+    // Chromium may retain argv past CefInitialize. On macOS use the original
+    // process-lifetime, null-terminated array, including for sandbox setup.
+    #[cfg(target_os = "macos")]
+    fn process_args() -> Args {
+        unsafe extern "C" {
+            fn _NSGetArgc() -> *mut std::ffi::c_int;
+            fn _NSGetArgv() -> *mut *mut *mut std::ffi::c_char;
+        }
+        // SAFETY: these are the process startup globals from crt_externs.h.
+        unsafe {
+            cef::MainArgs {
+                argc: *_NSGetArgc(),
+                argv: *_NSGetArgv(),
+            }
+            .into()
+        }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn process_args() -> Args {
+        Args::new()
+    }
+
+    #[cfg(target_os = "macos")]
+    thread_local! {
+        static FRAMEWORK: std::cell::RefCell<Option<Result<MacFramework, WeldError>>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
     impl CefRuntime {
+        /// Call before AppKit, fonts or GPU workers start. Chromium installs
+        /// process-wide malloc hooks during dlopen, not during CefInitialize.
+        #[cfg(target_os = "macos")]
+        pub fn prepare_macos_application(
+            cef_path: Option<&std::path::Path>,
+        ) -> Result<(), WeldError> {
+            if let Some(path) = cef_path {
+                // Deliver a loader error to the reader UI rather than exiting
+                // silently before its window exists. Never retry a partial load.
+                FRAMEWORK.set(Some(MacFramework::load(path)));
+            }
+            crate::mac_application::prepare()
+        }
+
         /// Load the matching framework and enter a dedicated sandboxed child.
-        /// macOS must initialize libcef_sandbox before cef_execute_process.
         #[cfg(not(target_os = "windows"))]
         pub fn execute_helper_from(cef_path: &std::path::Path) -> Result<i32, WeldError> {
-            maybe_load_library(cef_path)?;
-            Self::try_run_subprocess(&Args::new(), CefSandboxMode::Sandboxed)
+            let args = process_args();
+            #[cfg(target_os = "macos")]
+            {
+                // CEF requires the sandbox BEFORE dlopen, not just before
+                // CefExecuteProcess. Destruction happens in the reverse order.
+                let _sandbox = MacSandbox::initialize(args.as_main_args())?;
+                let _framework = MacFramework::load(cef_path)?;
+                Ok(objc2::rc::autoreleasepool(|_| {
+                    Self::execute_child(&args, CefSandboxMode::Sandboxed)
+                }))
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                maybe_load_library(cef_path)?;
+                Ok(Self::execute_child(&args, CefSandboxMode::Sandboxed))
+            }
         }
 
         /// Load libcef and call `cef_execute_process`. Must be the very first
@@ -253,66 +314,43 @@ mod cef_backed {
         /// Returns `Ok(Some(exit_code))` for CEF subprocesses — the caller must
         /// `std::process::exit(exit_code)`. Returns `Ok(None)` for the browser
         /// (host) process.
+        #[cfg(not(target_os = "macos"))]
         pub fn execute_process_from(
             cef_path: &std::path::Path,
             sandbox: CefSandboxMode,
         ) -> Result<Option<i32>, WeldError> {
             validate_direct_entrypoint(sandbox)?;
             maybe_load_library(cef_path)?;
+            let code = Self::execute_child(&Args::new(), sandbox);
+            Ok((code >= 0).then_some(code))
+        }
+
+        fn execute_child(args: &Args, sandbox: CefSandboxMode) -> i32 {
             pin_cef_api_version();
-            let args = Args::new();
-            // The same app both roles need: its render-process handler is what
-            // makes script evaluation possible in the renderer.
+            // The helper needs the same scheme and render-process handler as
+            // the browser or navigator script requests will never complete.
             let mut app = crate::app::WeldApp::build(std::sync::Arc::new(Vec::new()));
-            let code = cef::execute_process(
+            cef::execute_process(
                 Some(args.as_main_args()),
                 Some(&mut app),
                 sandbox_info_for(sandbox),
-            );
-            if code >= 0 { Ok(Some(code)) } else { Ok(None) }
+            )
         }
 
-        /// Run a CEF subprocess that loads the framework itself.
-        ///
-        /// macOS launches separate helper executables rather than re-running
-        /// the host binary, and those helpers must hand CEF the *same* app, or
-        /// the renderer has no handlers and anything needing the render process
-        /// (script results) silently never answers. A helper that calls
-        /// `cef_execute_process` on its own cannot know that.
-        pub fn try_run_subprocess(
-            args: &cef::args::Args,
-            sandbox: CefSandboxMode,
-        ) -> Result<i32, WeldError> {
-            pin_cef_api_version();
-            #[cfg(target_os = "macos")]
-            let _sandbox = MacSandbox::initialize(args.as_main_args(), sandbox)?;
-            let mut app = crate::app::WeldApp::build(std::sync::Arc::new(Vec::new()));
-            Ok(cef::execute_process(
-                Some(args.as_main_args()),
-                Some(&mut app),
-                sandbox_info_for(sandbox),
-            ))
-        }
-
-        /// Compatibility wrapper for helpers that cannot surface setup errors.
-        /// New helpers should call [`Self::try_run_subprocess`].
-        pub fn run_subprocess(args: &cef::args::Args, sandbox: CefSandboxMode) -> i32 {
-            match Self::try_run_subprocess(args, sandbox) {
-                Ok(code) => code,
-                Err(error) => {
-                    eprintln!("welding: {error}");
-                    1
-                }
-            }
-        }
-
-        /// Initialise CEF. Call after [`Self::execute_process_from`] confirms
-        /// this is the browser process.
+        /// Initialise CEF once in the browser process.
         pub fn initialize(config: CefRuntimeConfig) -> Result<Self, WeldError> {
             validate_direct_entrypoint(config.sandbox)?;
+            #[cfg(target_os = "macos")]
+            let framework = {
+                crate::mac_application::require_ready()?;
+                FRAMEWORK.take().ok_or_else(|| {
+                    WeldError::BrowserOp("CEF framework was not prepared before AppKit".into())
+                })??
+            };
+            #[cfg(not(target_os = "macos"))]
             maybe_load_library(&config.cef_path)?;
             pin_cef_api_version();
-            let args = Args::new();
+            let args = process_args();
             let mut app = crate::app::WeldApp::build(std::sync::Arc::new(
                 config.command_line_switches.clone(),
             ));
@@ -324,9 +362,18 @@ mod cef_backed {
                 sandbox_info_for(config.sandbox),
             );
             if code == 0 {
+                let code = cef::get_exit_code();
+                #[cfg(target_os = "macos")]
+                crate::mac_application::initialization_failed(code);
                 return Err(WeldError::InitFailed { code });
             }
-            Ok(CefRuntime { config })
+            #[cfg(target_os = "macos")]
+            crate::mac_application::start_pump();
+            Ok(CefRuntime {
+                config,
+                #[cfg(target_os = "macos")]
+                _framework: framework,
+            })
         }
 
         /// Block on CEF's message loop. Use when CEF owns the main thread.
@@ -338,7 +385,9 @@ mod cef_backed {
         ///
         /// Windows uses CEF's dedicated message-loop thread so this is a no-op.
         pub fn do_message_loop_work(&self) {
-            #[cfg(not(target_os = "windows"))]
+            #[cfg(target_os = "macos")]
+            crate::mac_application::pump();
+            #[cfg(not(any(target_os = "windows", target_os = "macos")))]
             cef::do_message_loop_work();
         }
 
@@ -349,6 +398,12 @@ mod cef_backed {
 
     impl Drop for CefRuntime {
         fn drop(&mut self) {
+            #[cfg(target_os = "macos")]
+            {
+                crate::mac_application::stop_pump();
+                objc2::rc::autoreleasepool(|_| cef::shutdown());
+            }
+            #[cfg(not(target_os = "macos"))]
             cef::shutdown();
         }
     }
@@ -448,13 +503,8 @@ mod cef_backed {
 
     #[cfg(target_os = "macos")]
     impl MacSandbox {
-        fn initialize(
-            args: &cef::MainArgs,
-            mode: CefSandboxMode,
-        ) -> Result<Option<Self>, WeldError> {
-            if mode == CefSandboxMode::UnsandboxedTrustedContent {
-                return Ok(None);
-            }
+        fn initialize(args: &cef::MainArgs) -> Result<Self, WeldError> {
+            crate::mac_application::main_thread()?;
 
             let executable = std::env::current_exe().map_err(|error| {
                 WeldError::SandboxSetup(format!("cannot locate macOS helper executable: {error}"))
@@ -497,7 +547,7 @@ mod cef_backed {
                 })?
             };
 
-            Ok(Some(Self { library, context }))
+            Ok(Self { library, context })
         }
     }
 
@@ -520,15 +570,17 @@ mod cef_backed {
         }
     }
 
-    /// Platform-specific library loading:
-    /// - macOS: `cef::load_library` must be called before any other CEF API.
-    /// - Windows: add `cef_path` to the DLL search path so `libcef.dll` is found
-    ///   even when not adjacent to the executable.
-    /// - Linux: `libcef.so` is expected to be in `LD_LIBRARY_PATH`; no action.
-    fn maybe_load_library(cef_path: &std::path::Path) -> Result<(), WeldError> {
-        #[cfg(target_os = "macos")]
-        {
+    #[cfg(target_os = "macos")]
+    struct MacFramework {
+        _main: objc2::MainThreadMarker,
+    }
+
+    #[cfg(target_os = "macos")]
+    impl MacFramework {
+        fn load(cef_path: &std::path::Path) -> Result<Self, WeldError> {
             use std::os::unix::ffi::OsStrExt;
+
+            let main = crate::mac_application::main_thread()?;
 
             const FRAMEWORK: &str =
                 "Chromium Embedded Framework.framework/Chromium Embedded Framework";
@@ -539,13 +591,29 @@ mod cef_backed {
                     path: lib_path.display().to_string(),
                 }
             })?;
-            let ok = unsafe { cef::load_library(Some(&*c_path.as_ptr().cast())) };
+            // SAFETY: the CString outlives cef_load_library, which copies the
+            // path. The guard owns the matching unload on successful load only.
+            let ok = unsafe { cef::sys::cef_load_library(c_path.as_ptr()) };
             if ok != 1 {
                 return Err(WeldError::CefLoadFailed {
                     path: lib_path.display().to_string(),
                 });
             }
+            Ok(Self { _main: main })
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    impl Drop for MacFramework {
+        fn drop(&mut self) {
+            if cef::unload_library() != 1 {
+                log::error!("could not unload the CEF framework");
+            }
+        }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn maybe_load_library(cef_path: &std::path::Path) -> Result<(), WeldError> {
         #[cfg(target_os = "windows")]
         {
             use windows::Win32::System::LibraryLoader::SetDllDirectoryW;

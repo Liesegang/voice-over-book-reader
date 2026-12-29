@@ -21,12 +21,17 @@ mod types;
 mod voiceroid;
 
 pub use aivis::{AivisVoice, aivis_voices, prepare_aivis};
-pub use aivis_assets::{aivis_native_catalog, import_aivis_native_model};
+pub use aivis_assets::{
+    aivis_native_can_download_bert, aivis_native_catalog, aivis_native_managed_model,
+    import_aivis_native_model,
+};
 pub use aivis_model::{
     AivisModelCatalog, AivisModelDiagnostic, AivisModelEntry, AivisModelInfo, AivisSpeaker,
     AivisStyle, inspect_model as inspect_aivis_model,
 };
 pub use aivis_native::{AivisNativeAudio, AivisNativeMark, AivisNativePaths, NativeAivis};
+#[cfg(target_os = "macos")]
+pub use audio::{finish_audio_workers, track_audio_worker};
 pub use audiobook::*;
 pub use engine::{SpeechController, SpeechFeeder};
 pub use kokoro_notices::nvidia_runtime_terms;

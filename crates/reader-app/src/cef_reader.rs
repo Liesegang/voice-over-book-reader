@@ -1678,12 +1678,11 @@ impl ReaderApp {
             reader.error = Some(error.to_string());
         }
         if let Some(error) = reader.error.as_ref() {
-            ui.painter().text(
-                ui.max_rect().center(),
-                Align2::CENTER_CENTER,
+            reader_error(
+                ui,
+                ui.max_rect(),
                 format!("本文を表示できません: {error}"),
-                FontId::proportional(14.),
-                p.ink,
+                p,
             );
         }
         self.cef_reader = Some(reader);

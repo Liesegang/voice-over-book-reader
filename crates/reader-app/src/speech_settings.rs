@@ -1,6 +1,8 @@
 use crate::{app::ReaderApp, settings_controls as controls, theme::Palette};
 use eframe::egui::{self, RichText, Ui};
+use std::path::Path;
 use std::sync::{Arc, Mutex};
+use std::time::SystemTime;
 
 #[derive(Default)]
 struct AivisCatalog {
@@ -15,11 +17,74 @@ struct AivisCatalog {
 struct NativeAivisCatalog {
     requested: bool,
     loading: bool,
-    catalog: reader_speech::AivisModelCatalog,
+    managed_modified: Option<SystemTime>,
+    catalog: Arc<reader_speech::AivisModelCatalog>,
     imported: Option<reader_speech::AivisModelEntry>,
     status: String,
     error: Option<String>,
 }
+
+impl NativeAivisCatalog {
+    fn needs_refresh(&mut self, managed: &Path) -> bool {
+        if self.loading {
+            return false;
+        }
+        // The downloader publishes the verified file atomically, before BERT
+        // or playback can fail. Watch that file, not transient progress text.
+        let modified = managed.metadata().and_then(|m| m.modified()).ok();
+        if self.requested && self.managed_modified == modified {
+            return false;
+        }
+        self.requested = true;
+        self.managed_modified = modified;
+        true
+    }
+}
+
+#[derive(Clone, Copy)]
+enum NativeAivisChoice<'a> {
+    Installed(&'a reader_speech::AivisModelEntry),
+    Download(&'a Path),
+}
+
+impl<'a> NativeAivisChoice<'a> {
+    fn path(self) -> &'a Path {
+        match self {
+            Self::Installed(entry) => &entry.path,
+            Self::Download(path) => path,
+        }
+    }
+
+    fn label(self) -> String {
+        match self {
+            Self::Installed(entry) => format!("{} {}", entry.info.name, entry.info.version),
+            Self::Download(_) => "まお 1.2.0（初回ダウンロード）".into(),
+        }
+    }
+
+    fn initial_voice(self) -> (u32, u32) {
+        match self {
+            Self::Installed(entry) => {
+                let speaker = &entry.info.speakers[0];
+                (speaker.local_id, speaker.styles[0].local_id)
+            }
+            Self::Download(_) => (0, 0),
+        }
+    }
+}
+
+fn native_aivis_choices<'a>(
+    models: &'a [reader_speech::AivisModelEntry],
+    managed: &'a Path,
+    auto_download: bool,
+) -> impl Iterator<Item = NativeAivisChoice<'a>> + Clone {
+    let offer = auto_download && !models.iter().any(|entry| entry.path == managed);
+    models
+        .iter()
+        .map(NativeAivisChoice::Installed)
+        .chain(offer.then_some(NativeAivisChoice::Download(managed)))
+}
+
 fn fetch_native_aivis(
     state: Arc<Mutex<NativeAivisCatalog>>,
     config: reader_speech::ProviderConfig,
@@ -32,7 +97,6 @@ fn fetch_native_aivis(
             return;
         }
         state.loading = true;
-        state.requested = true;
         state.error = None;
         state.status = if source.is_some() {
             "モデルを検証・追加しています"
@@ -41,7 +105,7 @@ fn fetch_native_aivis(
         }
         .into();
     }
-    std::thread::spawn(move || {
+    let worker = std::thread::spawn(move || {
         let result = (|| -> anyhow::Result<_> {
             let imported = source
                 .as_ref()
@@ -68,13 +132,18 @@ fn fetch_native_aivis(
         state.status.clear();
         match result {
             Ok((catalog, imported)) => {
-                state.catalog = catalog;
+                state.catalog = Arc::new(catalog);
                 state.imported = imported;
             }
             Err(error) => state.error = Some(format!("{error:#}")),
         }
         context.request_repaint();
     });
+    // An import may own a live ONNX validation session during shutdown.
+    #[cfg(target_os = "macos")]
+    reader_speech::track_audio_worker(worker);
+    #[cfg(not(target_os = "macos"))]
+    drop(worker);
 }
 
 fn fetch_aivis_catalog(
@@ -147,14 +216,8 @@ impl ReaderApp {
             self.speech_progress.clear();
         }
         ui.add_space(4.);
-        ui.add(
-            egui::Label::new(
-                RichText::new(self.provider_config().capability().detail)
-                    .size(12.)
-                    .color(p.muted),
-            )
-            .wrap(),
-        );
+        let capability = self.provider_config().capability();
+        ui.add(egui::Label::new(RichText::new(capability.detail).size(12.).color(p.muted)).wrap());
         match self.speech_provider.as_str() {
             "irodori" => {
                 controls::section(ui, "声を選ぶ", p);
@@ -336,7 +399,7 @@ impl ReaderApp {
                 }
             }
             "aivis_native" => {
-                self.native_aivis_settings(ui, p);
+                self.native_aivis_settings(ui, p, capability.available);
             }
             "aivis" => {
                 controls::section(ui, "AivisSpeech Engine", p);
@@ -683,7 +746,7 @@ impl ReaderApp {
 }
 
 impl ReaderApp {
-    fn native_aivis_settings(&mut self, ui: &mut Ui, p: Palette) {
+    fn native_aivis_settings(&mut self, ui: &mut Ui, p: Palette, assets_present: bool) {
         controls::section(ui, "AivisSpeech · 組み込み", p);
         let mut config = self.provider_config();
         let original = serde_json::to_value(&config).unwrap_or_default();
@@ -697,12 +760,11 @@ impl ReaderApp {
                 state
             }
         });
-        if !state.lock().unwrap_or_else(|e| e.into_inner()).requested {
-            fetch_native_aivis(state.clone(), config.clone(), None, ui.ctx().clone());
-        }
-        let (loading, catalog, imported, status, error) = {
+        let managed = reader_speech::aivis_native_managed_model();
+        let (rescan, loading, catalog, imported, status, error) = {
             let mut state = state.lock().unwrap_or_else(|e| e.into_inner());
             (
+                state.needs_refresh(managed),
                 state.loading,
                 state.catalog.clone(),
                 state.imported.take(),
@@ -710,6 +772,10 @@ impl ReaderApp {
                 state.error.clone(),
             )
         };
+        if rescan {
+            fetch_native_aivis(state.clone(), config.clone(), None, ui.ctx().clone());
+        }
+        let loading = loading || rescan;
         let reader_speech::ProviderConfig::AivisNative {
             model_path,
             speaker,
@@ -724,51 +790,52 @@ impl ReaderApp {
             return;
         };
         if let Some(imported) = imported {
+            (*speaker, *style) = NativeAivisChoice::Installed(&imported).initial_voice();
             *model_path = imported.path;
-            if let Some(first) = imported.info.speakers.first() {
-                *speaker = first.local_id;
-                *style = first.styles[0].local_id;
-            }
         }
-        let selected = catalog
-            .models
-            .iter()
-            .find(|entry| entry.path == *model_path);
-        let mut changed_model = false;
+        let choices = native_aivis_choices(&catalog.models, managed, *auto_download);
+        let mut selected = choices
+            .clone()
+            .find(|choice| choice.path() == model_path.as_path());
         controls::row(ui, "音声モデル", |ui, label_id| {
             let width = ui.available_width();
-            let label = selected
-                .map(|entry| format!("{} {}", entry.info.name, entry.info.version))
-                .unwrap_or_else(|| "モデル未選択 / 取得前".into());
-            egui::ComboBox::from_id_salt("native-aivis-model")
-                .width(width)
-                .truncate()
-                .selected_text(&label)
-                .show_ui(ui, |ui| {
-                    ui.set_width(width);
-                    ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
-                    for entry in &catalog.models {
-                        let label = format!("{} {}", entry.info.name, entry.info.version);
-                        changed_model |= ui
-                            .selectable_value(model_path, entry.path.clone(), &label)
-                            .on_hover_text(label)
-                            .changed();
-                    }
-                })
-                .response
-                .labelled_by(label_id)
-                .on_hover_text(label);
+            let label = match selected {
+                _ if loading && catalog.models.is_empty() => "モデルを確認中…".into(),
+                Some(choice) => choice.label(),
+                None if *model_path == managed => "まお 1.2.0（未導入）".into(),
+                None => format!(
+                    "{}（利用不可）",
+                    model_path.file_name().unwrap_or_default().to_string_lossy()
+                ),
+            };
+            ui.add_enabled_ui(choices.clone().next().is_some(), |ui| {
+                egui::ComboBox::from_id_salt("native-aivis-model")
+                    .width(width)
+                    .truncate()
+                    .selected_text(&label)
+                    .show_ui(ui, |ui| {
+                        ui.set_width(width);
+                        ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
+                        for choice in choices {
+                            let label = choice.label();
+                            let mut current = model_path.as_path();
+                            if ui
+                                .selectable_value(&mut current, choice.path(), &label)
+                                .on_hover_text(label)
+                                .changed()
+                            {
+                                *model_path = current.to_owned();
+                                (*speaker, *style) = choice.initial_voice();
+                                selected = Some(choice);
+                            }
+                        }
+                    })
+                    .response
+                    .labelled_by(label_id)
+                    .on_hover_text(label);
+            });
         });
-        let selected = catalog
-            .models
-            .iter()
-            .find(|entry| entry.path == *model_path);
-        if changed_model && let Some(first) = selected.and_then(|entry| entry.info.speakers.first())
-        {
-            *speaker = first.local_id;
-            *style = first.styles[0].local_id;
-        }
-        if let Some(entry) = selected {
+        if let Some(NativeAivisChoice::Installed(entry)) = selected {
             let mut changed_speaker = false;
             controls::row(ui, "話者", |ui, label_id| {
                 let width = ui.available_width();
@@ -837,12 +904,20 @@ impl ReaderApp {
                     ui.add(egui::Label::new(RichText::new(entry.info.license.as_deref().unwrap_or("ライセンスはモデル内に未提供です。作者の利用条件を確認してください。ReaderのMITライセンスは音声モデルには適用されません。")).size(11.)).wrap());
                 });
             });
-        } else {
-            ui.hyperlink_to(
-                "まおのモデル情報・ACML 1.0",
-                "https://hub.aivis-project.com/aivm-models/a59cb814-0083-4369-8542-f51a29e72af7",
-            );
-            ui.add(egui::Label::new(RichText::new("未導入の場合はまお約258MBと日本語BERT約653MBを初回利用時に取得します。各モデルの利用条件が適用されます。").size(12.).color(p.muted)).wrap());
+        } else if !loading {
+            if selected.is_some() {
+                ui.hyperlink_to(
+                    "まおのモデル情報・ACML 1.0",
+                    "https://hub.aivis-project.com/aivm-models/a59cb814-0083-4369-8542-f51a29e72af7",
+                );
+            } else {
+                let message = if *auto_download {
+                    "選択中のモデルが見つかりません。一覧から選ぶか、AIVMXを追加してください。"
+                } else {
+                    "自動取得はオフです。AIVMXを追加するか、「実行設定」で自動取得を有効にしてください。"
+                };
+                ui.add(egui::Label::new(RichText::new(message).size(12.).color(p.muted)).wrap());
+            }
         }
         let mut source = None;
         let mut refresh = false;
@@ -906,15 +981,63 @@ impl ReaderApp {
                 if ui.place(pick, egui::Button::new("フォルダーを選択")).clicked() && let Some(path)=rfd::FileDialog::new().pick_folder() {*bert_dir=path;}
             });
         });
+        let download_model = matches!(selected, Some(NativeAivisChoice::Download(_)));
+        let missing_bert = !assets_present
+            && (!bert_dir.join("model_fp16.onnx").is_file()
+                || !bert_dir.join("tokenizer.json").is_file());
+        let download_bert = missing_bert
+            && *auto_download
+            && reader_speech::aivis_native_can_download_bert(bert_dir);
+        let can_preview = selected.is_some()
+            && (!download_model || *auto_download)
+            && (!missing_bert || download_bert);
+        if !loading && selected.is_some() {
+            let message = if missing_bert && !download_bert {
+                "日本語BERTがありません。「実行設定」でmodel_fp16.onnxとtokenizer.jsonを含むフォルダーを選択してください。"
+            } else if download_model && download_bert {
+                "初回の試聴・読み上げ時にまお（約258 MB）と日本語BERT（約653 MB）をダウンロードします。"
+            } else if download_model {
+                "初回の試聴・読み上げ時にまお（約258 MB）をダウンロードします。"
+            } else if download_bert {
+                "初回の試聴・読み上げ時に日本語BERT（約653 MB）をダウンロードします。"
+            } else {
+                ""
+            };
+            if !message.is_empty() {
+                ui.add(egui::Label::new(RichText::new(message).size(12.).color(p.muted)).wrap());
+            }
+            if can_preview && *auto_download {
+                ui.add(
+                    egui::Label::new(
+                        RichText::new("ONNX Runtimeが未導入の場合は自動取得します。各モデルの利用条件が適用されます。")
+                            .size(12.)
+                            .color(p.muted),
+                    )
+                    .wrap(),
+                );
+            }
+        }
         if serde_json::to_value(&config).unwrap_or_default() != original {
             self.set_aivis_native_config(config.clone());
             self.sync_speech_settings();
         }
+        let updating = loading || source.is_some() || refresh;
         if source.is_some() || refresh {
-            fetch_native_aivis(state, config.clone(), source, ui.ctx().clone());
+            fetch_native_aivis(state, config, source, ui.ctx().clone());
         }
+        let preparing = self.speaking && self.speech_state == "準備中";
+        let preview_label = if preparing {
+            "準備中…"
+        } else if can_preview && (download_model || download_bert) {
+            "ダウンロードして試聴（1倍速）"
+        } else {
+            "選んだ声を試聴（1倍速）"
+        };
         if ui
-            .add_enabled(!loading, egui::Button::new("選んだ声を試聴（1倍速）"))
+            .add_enabled(
+                !updating && !preparing && can_preview,
+                egui::Button::new(preview_label),
+            )
             .clicked()
         {
             self.preview_voice();
@@ -933,5 +1056,86 @@ fn provider_label(id: &str) -> &str {
         "openai" => "OpenAI互換",
         "voicevox" => "VOICEVOX",
         _ => "外部コマンド",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn native_aivis_first_use_offers_only_the_managed_download_when_allowed() {
+        let managed = Path::new("models/mao-1.2.0.aivmx");
+        let mut choices = native_aivis_choices(&[], managed, true);
+        let choice = choices.next().unwrap();
+        assert!(matches!(choice, NativeAivisChoice::Download(path) if path == managed));
+        assert!(choice.label().contains("まお 1.2.0"));
+        assert!(choice.label().contains("ダウンロード"));
+        assert!(choices.next().is_none());
+        assert!(native_aivis_choices(&[], managed, false).next().is_none());
+    }
+
+    #[test]
+    fn native_aivis_download_is_replaced_by_real_metadata_without_shadowing_manual_models() {
+        let managed = Path::new("models/mao-1.2.0.aivmx");
+        let manual = Path::new("external/mao-1.2.0.aivmx");
+        let entry = |path: &Path, name: &str, speaker, style| reader_speech::AivisModelEntry {
+            path: path.to_owned(),
+            info: reader_speech::AivisModelInfo {
+                uuid: "12345678-1234-4234-9234-123456789abc".into(),
+                name: name.into(),
+                version: "1.2.0".into(),
+                architecture: "Style-Bert-VITS2 (JP-Extra)".into(),
+                license: None,
+                speakers: vec![reader_speech::AivisSpeaker {
+                    local_id: speaker,
+                    name: "話者".into(),
+                    styles: vec![reader_speech::AivisStyle {
+                        local_id: style,
+                        name: "スタイル".into(),
+                    }],
+                }],
+            },
+        };
+        let models = [
+            entry(manual, "外部", 17, 8),
+            entry(managed, "導入済み", 2, 9),
+        ];
+        let mut before = native_aivis_choices(&models[..1], managed, true);
+        let selected = before.find(|choice| choice.path() == manual).unwrap();
+        assert_eq!(selected.initial_voice(), (17, 8));
+        assert!(matches!(
+            before.next(),
+            Some(NativeAivisChoice::Download(_))
+        ));
+        for auto_download in [true, false] {
+            let mut choices = native_aivis_choices(&models, managed, auto_download);
+            let selected = choices.find(|choice| choice.path() == manual).unwrap();
+            assert_eq!(selected.initial_voice(), (17, 8));
+            let metadata = choices.next().unwrap();
+            assert_eq!(metadata.label(), "導入済み 1.2.0");
+            assert_eq!(metadata.initial_voice(), (2, 9));
+            assert!(choices.next().is_none());
+        }
+    }
+
+    #[test]
+    fn native_aivis_refresh_waits_for_publication_and_does_not_loop_on_bad_metadata() {
+        let dir = tempfile::tempdir().unwrap();
+        let managed = dir.path().join("mao-1.2.0.aivmx");
+        let partial = managed.with_extension("download");
+        let mut state = NativeAivisCatalog::default();
+        assert!(state.needs_refresh(&managed));
+        std::fs::write(&partial, "not a model").unwrap();
+        assert!(!state.needs_refresh(&managed));
+        state.loading = true;
+        std::fs::rename(partial, &managed).unwrap();
+        assert!(!state.needs_refresh(&managed));
+        state.loading = false;
+        assert!(state.needs_refresh(&managed));
+        assert!(!state.needs_refresh(&managed));
+        std::fs::remove_file(&managed).unwrap();
+        assert!(state.needs_refresh(&managed));
+        assert!(!state.needs_refresh(&managed));
     }
 }

@@ -73,10 +73,18 @@ class CefPackageTests(unittest.TestCase):
         (sdk / "archive.json").write_text(json.dumps({"type": "minimal", "name": f"cef_binary_{cef.PINS['cef']}_{pin['platform']}_minimal.tar.bz2", "sha1": pin["sha1"]}))
         (sdk / "CREDITS.html").write_text("Original Chromium credits fixture")
         if "apple" in target:
+            if os.name == "nt":
+                try:
+                    (root / "test-link").symlink_to("sdk", target_is_directory=True)
+                except OSError:
+                    self.skipTest("Creating framework symlinks requires Windows developer mode")
             framework = sdk / cef.FRAMEWORK
-            (framework / "Libraries").mkdir(parents=True)
-            (framework / "Libraries/libEGL.dylib").write_bytes(b"dylib fixture")
-            (framework / "Chromium Embedded Framework").write_bytes(b"framework fixture")
+            for name in ("Chromium Embedded Framework", "Libraries/libcef_sandbox.dylib",
+                         "Resources/Info.plist", "Resources/resources.pak", "Resources/icudtl.dat",
+                         "Resources/chrome_100_percent.pak", "Resources/chrome_200_percent.pak",
+                         "Resources/en.lproj/locale.pak", "Resources/ja.lproj/locale.pak"):
+                (framework / name).parent.mkdir(parents=True, exist_ok=True)
+                (framework / name).write_bytes(b"framework fixture")
         else:
             # Model the pinned Linux SDK independently of the package allowlist;
             # deriving both from cef.LINUX hid an obsolete libEGL requirement.
@@ -190,6 +198,10 @@ class CefPackageTests(unittest.TestCase):
                 package = base.packager.package(root, "aarch64-apple-darwin", root / "packages", sdk)
             with zipfile.ZipFile(package) as archive:
                 cef.validate_archive(archive, package.stem + "/", "aarch64-apple-darwin")
+                plist = plistlib.loads(archive.read(package.stem + "/Voice Over Book Reader.app/Contents/Info.plist"))
+                epub = next(doc for doc in plist["CFBundleDocumentTypes"] if "epub" in doc["CFBundleTypeExtensions"])
+                self.assertEqual(epub["LSHandlerRank"], "Alternate")
+                self.assertIn("org.idpf.epub-container", epub["LSItemContentTypes"])
                 for suffix in cef.MAC_HELPERS:
                     name = "voice-over-book-reader " + suffix
                     prefix = package.stem + "/Voice Over Book Reader.app/Contents/Frameworks/" + name + ".app/Contents/"
@@ -237,21 +249,31 @@ class CefPackageTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "hash differs"):
                     installer.validate_package(extracted)
 
+    def test_mac_missing_sandbox_library_or_locale_is_rejected(self):
+        for artifact in ("Libraries/libcef_sandbox.dylib", "Resources/ja.lproj/locale.pak"):
+            with self.subTest(artifact=artifact), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                metadata, _, sdk = self.fixture(root, "aarch64-apple-darwin")
+                (sdk / cef.FRAMEWORK / artifact).unlink()
+                with patch.object(base.packager, "cargo_metadata", return_value=metadata):
+                    with self.assertRaisesRegex(FileNotFoundError, artifact):
+                        base.packager.package(root, "aarch64-apple-darwin", root / "packages", sdk)
+
     def test_mac_framework_internal_symlink_is_preserved_in_zip(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             metadata, release, sdk = self.fixture(root, "x86_64-apple-darwin")
-            versions = sdk / cef.FRAMEWORK / "Versions"
-            (versions / "A/Resources").mkdir(parents=True)
-            (versions / "A/Resources/fixture.pak").write_bytes(b"resource")
-            try: (versions / "Current").symlink_to("A", target_is_directory=True)
-            except OSError: self.skipTest("Host does not permit creating a symlink; macOS/Linux CI exercise this contract")
+            self.assertFalse((sdk / cef.FRAMEWORK / "Versions").exists())
             with patch.object(base.packager, "cargo_metadata", return_value=metadata), patch.object(cef.subprocess, "run"):
                 package = base.packager.package(root, "x86_64-apple-darwin", root / "packages", sdk)
             with zipfile.ZipFile(package) as archive:
                 name = package.stem + "/Voice Over Book Reader.app/Contents/Frameworks/" + cef.FRAMEWORK + "/Versions/Current"
                 self.assertTrue(stat.S_ISLNK(archive.getinfo(name).external_attr >> 16))
                 self.assertEqual(archive.read(name), b"A")
+                framework = name.removesuffix("Versions/Current")
+                self.assertEqual(archive.read(framework + "Libraries"), b"Versions/A/Libraries")
+                self.assertEqual(archive.read(framework + "Versions/A/Libraries/libcef_sandbox.dylib"),
+                                 b"framework fixture")
                 cef.validate_archive(archive, package.stem + "/", "x86_64-apple-darwin")
 
     def test_shipping_gate_rejects_a_separately_installed_vc_runtime_dependency(self):

@@ -92,10 +92,12 @@ impl<'a> SandboxBootstrap<'a> {
         })))
     }
 }
-// CefRuntime's derived Clone must NOT be used: every clone calls shutdown on
-// Drop upstream. One Rc owns exactly one runtime and one shutdown.
+// One Rc owns the process runtime and its single shutdown.
 struct RuntimeInner<'a> {
     cef: welding::CefRuntime,
+    // Drop the isolated browser root only after CefShutdown.
+    #[cfg(target_os = "macos")]
+    _scratch: tempfile::TempDir,
     #[cfg(windows)]
     _bootstrap: SandboxBootstrap<'a>,
     #[cfg(not(windows))]
@@ -119,7 +121,15 @@ impl Runtime<'static> {
     pub fn run_subprocess_helper(cef_dir: &Path) -> Result<i32, RendererError> {
         welding::CefRuntime::execute_helper_from(cef_dir).map_err(platform)
     }
+    /// Install the AppKit event-dispatch contract and preload Chromium only
+    /// for an EPUB reader, before winit and the system font worker start.
+    #[cfg(target_os = "macos")]
+    pub fn prepare_macos_application(cef_dir: Option<&Path>) -> Result<(), RendererError> {
+        welding::CefRuntime::prepare_macos_application(cef_dir).map_err(platform)
+    }
+
     /// Dispatch CEF children before constructing any native application state.
+    #[cfg(not(target_os = "macos"))]
     pub fn dispatch_subprocess(cef_dir: &Path) -> Result<Option<i32>, RendererError> {
         welding::CefRuntime::execute_process_from(cef_dir, welding::CefSandboxMode::Sandboxed)
             .map_err(platform)
@@ -134,13 +144,27 @@ impl Runtime<'static> {
     ) -> Result<Self, RendererError> {
         let mut config =
             welding::CefRuntimeConfig::new(cef_dir.into(), welding::CefSandboxMode::Sandboxed);
-        config.cache_path = Some(cache_root.as_ref().to_path_buf());
+        #[cfg(target_os = "macos")]
+        let scratch = tempfile::Builder::new()
+            .prefix("epub-")
+            .tempdir_in(cache_root.as_ref())
+            .map_err(platform)?;
+        #[cfg(target_os = "macos")]
+        {
+            config.cache_path = Some(scratch.path().to_owned());
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            config.cache_path = Some(cache_root.as_ref().to_owned());
+        }
         config.browser_subprocess_path = subprocess_path;
         config.user_agent_product = Some("VoiceOverBookReader/0.3".into());
         config.command_line_switches = book_runtime_switches();
         let cef = welding::CefRuntime::initialize(config).map_err(platform)?;
         Ok(Self(Rc::new(RuntimeInner {
             cef,
+            #[cfg(target_os = "macos")]
+            _scratch: scratch,
             _lifetime: std::marker::PhantomData,
         })))
     }
@@ -429,6 +453,12 @@ impl<'a> GpuBookSurface<'a> {
     ) -> Result<Self, RendererError> {
         if !options.scale_factor.is_finite() || options.scale_factor <= 0. {
             return Err(RendererError::Protocol("Invalid display scale".into()));
+        }
+        #[cfg(target_os = "macos")]
+        if options.profile.is_some() {
+            return Err(RendererError::Platform(
+                "The macOS EPUB renderer requires an in-memory browser context".into(),
+            ));
         }
         let host = welding::HostWgpuContext::new(device, queue);
         #[cfg(windows)]
@@ -952,6 +982,11 @@ fn book_runtime_switches() -> Vec<(String, Option<String>)> {
         "disable-background-networking",
         "disable-component-update",
         "disable-sync",
+        // Local books have no sign-in or persistent browser profile. Chromium
+        // otherwise requests Chromium Safe Storage when OS Crypt starts, even
+        // for an off-the-record context. Never use this with persistent data.
+        #[cfg(target_os = "macos")]
+        "use-mock-keychain",
     ]
     .into_iter()
     .map(|name| (name.to_owned(), None))

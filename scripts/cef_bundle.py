@@ -8,6 +8,7 @@ import posixpath
 from pathlib import Path, PurePosixPath
 import re
 import shutil
+import stat
 import struct
 import subprocess
 
@@ -15,6 +16,17 @@ PINS = json.loads(Path(__file__).with_name("cef-runtime-pins.json").read_text())
 HELPER = "voice-over-book-reader-cef-helper"
 FRAMEWORK = "Chromium Embedded Framework.framework"
 MAC_HELPERS = ("Helper", "Helper (GPU)", "Helper (Renderer)", "Helper (Plugin)", "Helper (Alerts)")
+MAC_FRAMEWORK_LINKS = {
+    "Chromium Embedded Framework": "Versions/A/Chromium Embedded Framework",
+    "Libraries": "Versions/A/Libraries",
+    "Resources": "Versions/A/Resources",
+    "Versions/Current": "A",
+}
+MAC_FRAMEWORK_FILES = (
+    "Chromium Embedded Framework", "Libraries/libcef_sandbox.dylib", "Resources/Info.plist",
+    "Resources/icudtl.dat", "Resources/resources.pak", "Resources/chrome_100_percent.pak",
+    "Resources/chrome_200_percent.pak", "Resources/en.lproj/locale.pak", "Resources/ja.lproj/locale.pak",
+)
 COMMON = ("icudtl.dat", "resources.pak", "chrome_100_percent.pak", "chrome_200_percent.pak", "v8_context_snapshot.bin")
 WINDOWS = ("libcef.dll", "chrome_elf.dll", "d3dcompiler_47.dll", "dxcompiler.dll", "dxil.dll", "vk_swiftshader.dll", "vk_swiftshader_icd.json", "vulkan-1.dll")
 # CEF 154's CEF_BINARY_FILES / README.redistrib.txt: ANGLE is no longer
@@ -164,7 +176,15 @@ def stage(root: Path, target: str, release: Path, package: Path, sdk: Path, vers
         app = package / "Voice Over Book Reader.app"
         frameworks = app / "Contents/Frameworks"
         frameworks.mkdir(parents=True, exist_ok=True)
-        shutil.copytree(sdk / FRAMEWORK, frameworks / FRAMEWORK, symlinks=True)
+        # CEF ships a flat SDK; reproduce its COPY_MAC_FRAMEWORK layout before
+        # code signing, including the helper's relative sandbox-library path.
+        framework = frameworks / FRAMEWORK
+        for name in MAC_FRAMEWORK_FILES:
+            if not (sdk / FRAMEWORK / name).is_file():
+                raise FileNotFoundError(f"Required CEF framework file is missing: {name}")
+        shutil.copytree(sdk / FRAMEWORK, framework / "Versions/A", symlinks=True)
+        for name, destination in MAC_FRAMEWORK_LINKS.items():
+            (framework / name).symlink_to(destination, target_is_directory=name != "Chromium Embedded Framework")
         for suffix in MAC_HELPERS:
             name = f"voice-over-book-reader {suffix}"
             contents = frameworks / (name + ".app") / "Contents"
@@ -290,10 +310,17 @@ def validate_archive(archive, prefix: str, target: str) -> set[str]:
             raise ValueError("Unexpected runtime DLL")
     elif "apple" in target:
         base = "Voice Over Book Reader.app/Contents/Frameworks/"
-        mandatory.add(base + FRAMEWORK + "/Chromium Embedded Framework")
+        framework = base + FRAMEWORK + "/"
+        mandatory.update(framework + "Versions/A/" + name for name in MAC_FRAMEWORK_FILES)
+        for name, destination in MAC_FRAMEWORK_LINKS.items():
+            path = prefix + framework + name
+            if (framework + name not in names or not stat.S_ISLNK(archive.getinfo(path).external_attr >> 16)
+                    or archive.read(path) != destination.encode("utf8")):
+                raise ValueError("Invalid CEF framework link: " + name)
         for suffix in MAC_HELPERS:
             helper = "voice-over-book-reader " + suffix
             mandatory.add(base + helper + ".app/Contents/MacOS/" + helper)
+            mandatory.add(base + helper + ".app/Contents/Info.plist")
     else:
         mandatory |= set(COMMON + LINUX) | {HELPER, "locales/en-US.pak", "locales/ja.pak"}
     if mandatory - names:

@@ -4,6 +4,7 @@ use crate::{Cancellation, ProviderConfig, aivis_model, aivis_native::AivisNative
 use anyhow::{Context, Result, ensure};
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
 
 const MAO_UUID: &str = "a59cb814-0083-4369-8542-f51a29e72af7";
 const BERT_REV: &str = "d701ec67708287b20d2063270f6b535e6eed09ab";
@@ -52,9 +53,24 @@ fn retain_notices(directory: &Path) -> Result<()> {
     Ok(())
 }
 
-fn managed_root() -> PathBuf {
-    crate::data_dir().join("speech/aivis-native")
+fn managed_root() -> &'static Path {
+    static ROOT: LazyLock<PathBuf> =
+        LazyLock::new(|| crate::data_dir().join("speech/aivis-native"));
+    &ROOT
 }
+
+/// The only AIVMX destination eligible for automatic acquisition. Unlike the
+/// initial profile, this never points into an existing Engine installation.
+pub fn aivis_native_managed_model() -> &'static Path {
+    static MODEL: LazyLock<PathBuf> =
+        LazyLock::new(|| managed_root().join("models/mao-1.2.0.aivmx"));
+    &MODEL
+}
+
+pub fn aivis_native_can_download_bert(bert_dir: &Path) -> bool {
+    bert_dir.starts_with(managed_root())
+}
+
 fn engine_data() -> Option<PathBuf> {
     directories::BaseDirs::new().map(|base| base.data_dir().join("AivisSpeech-Engine"))
 }
@@ -65,7 +81,7 @@ pub(crate) fn default_paths() -> (PathBuf, PathBuf) {
         .as_ref()
         .map(|path| path.join("Models").join(format!("{MAO_UUID}.aivmx")))
         .filter(|path| path.is_file())
-        .unwrap_or_else(|| root.join("models/mao-1.2.0.aivmx"));
+        .unwrap_or_else(|| aivis_native_managed_model().to_owned());
     let bert = existing
         .map(|path| {
             path.join("BertModelCaches").join(format!(
@@ -192,10 +208,10 @@ pub(crate) fn prepare(
     };
     cancel.check()?;
     retain_notices(&managed_root().join("licenses/native"))?;
-    let default = managed_root().join("models/mao-1.2.0.aivmx");
-    if !model_path.is_file() || (*auto_download && same_path(model_path, &default)) {
+    let download_model = *auto_download && same_path(model_path, aivis_native_managed_model());
+    if !model_path.is_file() || download_model {
         ensure!(
-            *auto_download && same_path(model_path, &default),
+            download_model,
             "AIVMXがありません。モデルを追加するかファイルを選択してください"
         );
         crate::native::download(
@@ -214,6 +230,7 @@ pub(crate) fn prepare(
     retain_model_license(&info)?;
     let bert_model = bert_dir.join("model_fp16.onnx");
     let tokenizer = bert_dir.join("tokenizer.json");
+    let download_bert = *auto_download && aivis_native_can_download_bert(bert_dir);
     for (path, name, size, sha) in [
         (
             &bert_model,
@@ -228,9 +245,9 @@ pub(crate) fn prepare(
             "21a17e4d0032739e82dc60f155b4ae37e94519103e0d399657fdd249ec3e7905",
         ),
     ] {
-        if !path.is_file() || (*auto_download && path.starts_with(managed_root())) {
+        if !path.is_file() || download_bert {
             ensure!(
-                *auto_download && path.starts_with(managed_root()),
+                download_bert,
                 "日本語BERTの{name}がありません。model_fp16.onnxとtokenizer.jsonを含むフォルダーを選択してください。既存Engineのフォルダーへは書き込みません"
             );
             crate::native::download(

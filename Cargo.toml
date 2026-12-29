@@ -28,3 +28,8 @@ opt-level = 2
 [profile.release]
 lto = "thin"
 strip = true
+
+# Apple ld 27200 can leave stripped proc-macro dylibs with a misaligned
+# LINKEDIT string table. Build tools aren't shipped with the application.
+[profile.release.build-override]
+strip = "none"

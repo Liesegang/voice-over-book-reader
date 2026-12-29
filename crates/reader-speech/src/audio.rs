@@ -337,6 +337,28 @@ impl OutputState {
             .min(self.frames() as u64)
     }
 }
+// AppKit can return to dyld while detached Core Audio and ONNX destructors
+// still run. Keep switching providers asynchronous, but join before exit.
+#[cfg(target_os = "macos")]
+static WORKERS: Mutex<Vec<std::thread::JoinHandle<()>>> = Mutex::new(Vec::new());
+
+#[cfg(target_os = "macos")]
+pub fn track_audio_worker(worker: std::thread::JoinHandle<()>) {
+    let mut workers = WORKERS.lock().unwrap();
+    workers.retain(|worker| !worker.is_finished());
+    workers.push(worker);
+}
+
+#[cfg(target_os = "macos")]
+pub fn finish_audio_workers() {
+    let workers = std::mem::take(&mut *WORKERS.lock().unwrap());
+    for worker in workers {
+        if worker.join().is_err() {
+            tracing::error!("Audio worker panicked during shutdown");
+        }
+    }
+}
+
 pub(crate) struct Player {
     _stream: cpal::Stream,
     shared: Arc<Mutex<OutputState>>,

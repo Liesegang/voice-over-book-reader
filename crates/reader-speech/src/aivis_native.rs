@@ -51,7 +51,7 @@ impl NativeAivis {
     }
     pub fn load_with_cuda(paths: &AivisNativePaths, use_cuda: bool) -> Result<Self> {
         let data = aivis_model::model_data(&paths.model)?;
-        aivis_model::initialize_runtime(&paths.runtime_library)?;
+        crate::kokoro_ort_assets::initialize_runtime(&paths.runtime_library)?;
         let started = Instant::now();
         let model = session(&paths.model, use_cuda)?;
         tracing::info!(target: "vobr_perf", phase = "aivis_session_load", graph = "voice", cuda = use_cuda, elapsed_ms = started.elapsed().as_secs_f64() * 1000.0);
@@ -256,7 +256,7 @@ fn scalar(value: f32) -> Result<Tensor<f32>> {
     Ok(Tensor::from_array((Vec::<usize>::new(), vec![value]))?)
 }
 fn session(path: &std::path::Path, use_cuda: bool) -> Result<Session> {
-    let mut builder = Session::builder()?
+    let mut builder = crate::kokoro_ort_assets::session_builder()?
         .with_optimization_level(GraphOptimizationLevel::Level3)?
         .with_intra_threads(4)?;
     if use_cuda {

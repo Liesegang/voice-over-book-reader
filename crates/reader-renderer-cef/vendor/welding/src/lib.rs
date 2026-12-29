@@ -55,6 +55,9 @@ pub mod native_frame;
 pub mod runtime;
 pub mod surface;
 
+#[cfg(all(target_os = "macos", feature = "cef-runtime"))]
+mod mac_application;
+
 #[cfg(target_os = "macos")]
 mod wgpu_compat;
 

@@ -558,6 +558,30 @@ fn wheel(unit: egui::MouseWheelUnit, y: f32) -> egui::Event {
     }
 }
 
+#[test]
+fn reader_error_keeps_long_framework_paths_inside_the_window() {
+    let mut fixture = TestApp::new();
+    fixture.app.screen = Screen::Reader;
+    let message = format!(
+        "本文を表示できません: Book renderer: {}Chromium Embedded Framework",
+        "/Applications/Voice Over Book Reader.app/Contents/Frameworks/".repeat(3)
+    );
+    fixture.app.open_error = Some(message.clone());
+    let size = vec2(820., 580.);
+    let output = fixture.frame(size, vec![]);
+    let bounds = output
+        .shapes
+        .iter()
+        .find_map(|shape| match &shape.shape {
+            egui::Shape::Text(text) if text.galley.job.text == message => {
+                Some(Rect::from_min_size(text.pos, text.galley.size()))
+            }
+            _ => None,
+        })
+        .expect("the full diagnostic must be painted");
+    assert!(Rect::from_min_size(Pos2::ZERO, size).contains_rect(bounds));
+}
+
 fn text_bounds(output: &egui::FullOutput, prefix: &str) -> Rect {
     fn find(shape: &egui::Shape, prefix: &str) -> Option<Rect> {
         match shape {

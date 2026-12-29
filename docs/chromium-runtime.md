@@ -19,6 +19,10 @@ The macOS application contains the CEF framework and five standard CEF Helper
 applications. Nested libraries, the framework, helpers and outer application are
 signed inside out. CI verifies the complete bundle with codesign --deep --strict.
 Ad-hoc signing is not Apple notarization.
+The macOS EPUB renderer uses in-memory browser contexts and a fresh disposable
+Chromium root. It does not need access to macOS Keychain or Chromium Safe Storage.
+This local-only browser configuration must not be used for sign-in or persistent
+browser profiles. Books, reading positions and settings use the native library.
 
 Linux includes libcef, its helper executable and chrome-sandbox.
 The application keeps Chromium sandboxing enabled.
@@ -71,4 +75,6 @@ Windows x64 was checked in the actual native application with accelerated CEF.
 See the [GUI validation scope](epub-support.md#windowsで確認した範囲).
 The initial integration also exercised SAPI speech highlights and page following.
 These checks do not certify full EPUB conformance or other speech backends.
-macOS and Linux GUI/audio operation remains untested on real devices.
+On Apple Silicon, a packaged app displayed horizontal and vertical Japanese EPUBs
+with ruby and images and followed native AivisSpeech playback. Intel Mac and Linux
+GUI/audio operation remain unverified.

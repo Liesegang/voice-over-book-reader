@@ -152,6 +152,14 @@ def package(root: Path, target: str, output_dir: Path, cef_path: Path | None = N
                 "CFBundleShortVersionString": version, "CFBundleVersion": version,
                 "LSMinimumSystemVersion": "15.0", "NSHighResolutionCapable": True,
             }
+            if uses_cef:
+                plist["CFBundleDocumentTypes"] = [{
+                    "CFBundleTypeName": "EPUB",
+                    "CFBundleTypeRole": "Viewer",
+                    "LSHandlerRank": "Alternate",
+                    "LSItemContentTypes": ["org.idpf.epub-container"],
+                    "CFBundleTypeExtensions": ["epub"],
+                }]
             with (app / "Contents" / "Info.plist").open("wb") as file:
                 plistlib.dump(plist, file)
         for binary in binaries:

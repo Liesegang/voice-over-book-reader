@@ -13,6 +13,8 @@ mod icons;
 mod latency;
 mod layout;
 mod library_ipc;
+#[cfg(target_os = "macos")]
+mod open_documents;
 mod pagination;
 mod pronunciation_settings;
 mod reading_surface;
@@ -63,6 +65,10 @@ pub fn run_native_shell() -> anyhow::Result<()> {
     latency::initialize(started);
     latency::event("process_started", 0);
     let args: Vec<String> = std::env::args().skip(1).collect();
+    #[cfg(target_os = "macos")]
+    if !args.iter().any(|arg| arg == "--native-renderer") {
+        bootstrap::prepare_macos_application(&args)?;
+    }
     // Only isolated screenshot/performance runs may alter the diagnostic
     // viewport. Normal reader launches retain the platform's native scale.
     let diagnostic = if args.iter().any(|arg| arg == "--data-dir")
@@ -106,7 +112,9 @@ pub fn run_native_shell() -> anyhow::Result<()> {
     if !args.iter().any(|arg| arg == "--native-renderer") {
         bootstrap::configure_gpu(&mut native)?;
     }
-    eframe::run_native(
+    #[cfg(target_os = "macos")]
+    open_documents::register();
+    let result = eframe::run_native(
         "Voice Over Book Reader",
         native,
         Box::new(move |cc| {
@@ -116,7 +124,10 @@ pub fn run_native_shell() -> anyhow::Result<()> {
             Ok(Box::new(app::ReaderApp::new(cc, &args)?))
         }),
     )
-    .map_err(|error| anyhow::anyhow!("{error}"))
+    .map_err(|error| anyhow::anyhow!("{error}"));
+    #[cfg(target_os = "macos")]
+    reader_speech::finish_audio_workers();
+    result
 }
 
 /// Windows CEF bootstrap owns the sandbox context throughout this call.

@@ -68,12 +68,6 @@ pub(crate) struct ModelData {
     pub add_blank: bool,
     pub styles: Vec<Vec<f32>>,
 }
-pub(crate) fn initialize_runtime(library: &Path) -> Result<()> {
-    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        ort::init_from(library.to_string_lossy()).with_name("voice-over-book-reader").commit()
-    })).map_err(|_|anyhow::anyhow!("ONNX Runtimeを初期化できません。ライブラリの互換性またはORT_DYLIB_PATHを確認し、読書ウィンドウを開き直してください"))??;
-    Ok(())
-}
 
 fn varint(reader: &mut impl Read) -> Result<u64> {
     let mut value = 0u64;
@@ -481,8 +475,8 @@ pub fn import_model(
     // the temporary file handle before validation, keeping its cleanup guard.
     let pending = pending.into_temp_path();
     let data = model_data(&pending)?;
-    initialize_runtime(runtime_library)?;
-    let session = ort::session::Session::builder()?
+    crate::kokoro_ort_assets::initialize_runtime(runtime_library)?;
+    let session = crate::kokoro_ort_assets::session_builder()?
         .with_intra_threads(2)?
         .commit_from_file(&pending)?;
     validate_session(&session)?;
